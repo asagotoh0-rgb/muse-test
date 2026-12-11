@@ -6,7 +6,7 @@
 を求め、左右それぞれ最も長い根の長さを CSV に出力する。
 
 使い方の例:
-  python root_length.py images/ --px-per-mm 11.8 --roi 100,1000,1250,1100 --overlay-dir overlays
+  python root_length.py images/ --mark-mm 100 --roi 110,1000,1190,1100 --overlay-dir overlays
   python root_length.py a.jpg --mode total   # 側根も含めた総延長
 """
 from __future__ import annotations
@@ -170,8 +170,60 @@ def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
     return out
 
 
+def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
+    """緑のテープに描いた黒い「]」形の印を探し、上下の横線の間隔からスケールを求める。
+
+    印は細くかすれ、テープの横縞で途切れるので、縦方向に穴埋めしてから
+    いちばん縦に長い暗い線を印とみなす。上下の横線の中心どうしの距離 = mark_mm。
+    """
+    from scipy import ndimage as ndi
+
+    if rgb.ndim != 3:
+        return None
+    hsv = color.rgb2hsv(rgb[..., :3])
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    green = (hue > 0.25) & (hue < 0.5) & (sat > 0.25) & (val > 0.35)
+    lab = measure.label(green)
+    best = None
+    for r in measure.regionprops(lab):
+        if r.area < 5000:
+            continue
+        r0, c0, r1, c1 = r.bbox
+        tape = ndi.binary_fill_holes(morphology.closing(lab[r0:r1, c0:c1] == r.label, morphology.disk(15)))
+        tape = morphology.erosion(tape, morphology.disk(5))
+        dark = tape & (val[r0:r1, c0:c1] < 0.3)
+        joined = morphology.closing(dark, np.ones((41, 3), bool))  # 縦の途切れをつなぐ
+        for c in measure.regionprops(measure.label(joined, connectivity=2)):
+            hgt = c.bbox[2] - c.bbox[0]
+            if best is None or hgt > best[0]:
+                best = (hgt, c, dark, r0, c0)
+    if best is None or best[0] < 50:
+        return None
+    _, c, dark, oy, ox = best
+    a0, b0, a1, b1 = c.bbox
+    sub = dark[a0:a1, b0:b1] & c.image
+    rows = sub.sum(1).astype(float)
+    tick = np.where(rows >= max(10, 0.3 * rows.max()))[0]
+    if len(tick) < 2:
+        return None
+    groups = np.split(tick, np.where(np.diff(tick) > 5)[0] + 1)
+    if len(groups) < 2:
+        return None
+    centers = []
+    for gidx in (groups[0], groups[-1]):
+        yy = (gidx * rows[gidx]).sum() / rows[gidx].sum()
+        xs = np.where(sub[gidx].any(0))[0]
+        centers.append((oy + a0 + yy, ox + b0 + xs.mean()))
+    (y1, x1), (y2, x2) = centers
+    L = float(y2 - y1)
+    if L < 50:
+        return None
+    return {"px_per_mm": L / mark_mm, "length_px": L, "top": (y1, x1), "bottom": (y2, x2)}
+
+
 def analyze(path: Path, args) -> dict:
-    gray = to_gray(load_image(path))
+    rgb = load_image(path)
+    gray = to_gray(rgb)
     H, W = gray.shape
     work = 1.0 - gray if args.invert else gray
     if args.blur > 0:
@@ -203,7 +255,8 @@ def analyze(path: Path, args) -> dict:
     sk = np.zeros_like(gray, bool)
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split if args.split is not None else x + w / 2
-    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h)}
+    mark = find_scale_mark(rgb, args.mark_mm) if args.mark_mm else None
+    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "mark": mark}
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -254,6 +307,12 @@ def save_overlay(res: dict, picked: list[dict], out: Path) -> None:
     rgb[[y, min(y + h, gray.shape[0]) - 1], x:x + w] = [1.0, 0.85, 0.3]
     sx = int(res["split"])
     rgb[y:y + h:6, sx] = [1.0, 0.85, 0.3]
+    if res.get("mark"):  # 検出したスケールの印（水色）
+        (y1, x1), (y2, _) = res["mark"]["top"], res["mark"]["bottom"]
+        xc = int(x1)
+        rgb[int(y1):int(y2) + 1, max(0, xc - 40):xc - 30] = [0.3, 0.9, 1.0]
+        for yy in (int(y1), int(y2)):
+            rgb[max(0, yy - 1):yy + 2, max(0, xc - 60):xc + 20] = [0.3, 0.9, 1.0]
     out.parent.mkdir(parents=True, exist_ok=True)
     io.imsave(out, img_as_ubyte(rgb), check_contrast=False)
 
@@ -283,6 +342,9 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--px-per-mm", type=float, help="1 mm あたりのピクセル数（ブラウザ版の校正値をそのまま使える）")
     g.add_argument("--dpi", type=float, help="スキャナの解像度。px/mm = dpi / 25.4")
+    ap.add_argument("--mark-mm", type=float, default=100.0,
+                    help="緑のテープの黒い印の長さ(mm)。画像ごとに印を測ってスケールを決める（既定 100 = 10 cm）。"
+                         "撮影距離が変わっても毎回測り直すので、前の画像の値は使わない。0 で無効にし --px-per-mm を使う")
     ap.add_argument("--mode", choices=["longest", "total"], default="longest",
                     help="longest: 左右それぞれ最も長い根（既定） / total: 写っている根の総延長")
     ap.add_argument("--roi", type=parse_roi, help="測定範囲 x,y,幅,高さ。水槽の内側（縁と側面のガラスを除く）を指定")
@@ -307,11 +369,10 @@ def main(argv=None) -> int:
 
     if args.dpi:
         args.px_per_mm = args.dpi / 25.4
-    scale = args.px_per_mm
-    if not scale:
-        print("注意: --px-per-mm も --dpi も指定がないため、長さは px のみ出力します", file=sys.stderr)
-    min_px = args.min_mm * scale if scale else args.min_px
-    mm = lambda px: round(px / scale, 2) if scale else ""
+    if args.mark_mm and args.px_per_mm:
+        print("注意: --mark-mm が有効なので --px-per-mm / --dpi は使いません（画像ごとに印を測ります）", file=sys.stderr)
+    if not args.mark_mm and not args.px_per_mm:
+        print("注意: スケールの指定がないため、長さは px のみ出力します", file=sys.stderr)
 
     files = collect(args.inputs)
     if not files:
@@ -322,9 +383,22 @@ def main(argv=None) -> int:
     for f in files:
         res = analyze(f, args)
         thr255 = round(res["thr"] * 255, 1)
+        mark_px = ""
+        if args.mark_mm:  # 画像ごとに印を測る。見つからなければ mm は空欄（別の値で代用しない）
+            if res["mark"]:
+                scale, source, mark_px = res["mark"]["px_per_mm"], "印", round(res["mark"]["length_px"], 1)
+            else:
+                scale, source = None, "印が見つからない"
+                print(f"{f.name}: スケールの印が見つかりません。mm は空欄になります", file=sys.stderr)
+        else:
+            scale, source = args.px_per_mm, ("指定値" if args.px_per_mm else "")
+        min_px = args.min_mm * scale if scale else args.min_px
+        mm = lambda px: round(px / scale, 2) if scale else ""
+        extra = {"mark_px": mark_px, "px_per_mm": round(scale, 4) if scale else "",
+                 "mm_per_px": round(1 / scale, 5) if scale else "", "scale_from": source}
         if args.mode == "total":
             L = sum(chain_length(ch, args.step) for ch in res["chains"])
-            rows.append({"file": f.name, "length_px": round(L, 1), "length_mm": mm(L), "threshold": thr255})
+            rows.append({"file": f.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
             print(f"{f.name}: 総延長 {round(L, 1)} px {mm(L)}")
             picked = []
         else:
@@ -336,7 +410,7 @@ def main(argv=None) -> int:
             for side, test in (("左", lambda c: c["base"][1] < res["split"]), ("右", lambda c: c["base"][1] >= res["split"])):
                 mine = [c for c in cands if test(c)]
                 best = max(mine, key=lambda c: c["length"], default=None)
-                row = {"file": f.name, "side": side, "length_px": "", "length_mm": "",
+                row = {"file": f.name, "side": side, "length_px": "", "length_mm": "", **extra,
                        "base_x": "", "base_y": "", "tip_x": "", "tip_y": "", "threshold": thr255, "note": ""}
                 if best:
                     picked.append(best)
