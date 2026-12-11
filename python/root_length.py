@@ -432,15 +432,15 @@ def measure_image(path: Path, args) -> dict:
     mm = lambda px: round(px / scale, 2) if scale else ""
     extra = {"mark_px": mark_px, "px_per_mm": round(scale, 4) if scale else "",
              "mm_per_px": round(1 / scale, 5) if scale else "", "scale_from": source}
-    rows, picked, cands = [], [], []
+    rows, picked, cands, lines = [], [], [], []
     if args.mode == "total":
         L = sum(chain_length(ch, args.step) for ch in res["chains"])
         rows.append({"file": path.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
     else:
         rx, ry, rw, rh = res["roi"]
         band = ry + rh * args.top_band if args.top_band > 0 else float("inf")
-        cands = [c for c in longest_paths(res["chains"], args.step)
-                 if c["length"] >= min_px and c["base"][0] <= band]
+        lines = [c for c in longest_paths(res["chains"], args.step) if c["length"] >= max(15.0, min_px * 0.3)]
+        cands = [c for c in lines if c["length"] >= min_px and c["base"][0] <= band]
         for side, test in (("左", lambda c: c["base"][1] < res["split"]), ("右", lambda c: c["base"][1] >= res["split"])):
             best = max((c for c in cands if test(c)), key=lambda c: c["length"], default=None)
             row = {"file": path.name, "side": side, "length_px": "", "length_mm": "", **extra,
@@ -454,7 +454,7 @@ def measure_image(path: Path, args) -> dict:
             else:
                 row["note"] = "検出なし"
             rows.append(row)
-    return {"rows": rows, "picked": picked, "cands": cands, "res": res, "scale": scale,
+    return {"rows": rows, "picked": picked, "cands": cands, "lines": lines, "res": res, "scale": scale,
             "roi": res["roi"], "roi_from": res["roi_from"], "split": res["split"], "mark": res["mark"], "shape": res["gray"].shape}
 
 

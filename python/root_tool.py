@@ -86,6 +86,8 @@ class App:
         self.gen = 0                        # 中止したら増やす (古い仕事は捨てる)
         self.n_total = self.n_done = 0
         self.saving = False
+        self.fixed_roi = None               # 「全画像に使う」で決めた測定範囲
+        self.roi_vars = [tk.StringVar() for _ in range(4)]
 
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
@@ -163,7 +165,7 @@ class App:
         ttk.Label(tb, textvariable=self.zoom_label, width=7).pack(side="left", padx=4)
         ttk.Checkbutton(tb, text="候補の線も表示", variable=self.show_cands,
                         command=self.draw_overlay).pack(side="left", padx=4)
-        ttk.Label(tb, text="ホイール: 拡大・縮小 / 右ドラッグ: 移動 / 左ドラッグ: 測定範囲を指定し直す",
+        ttk.Label(tb, text="ホイール: 拡大・縮小 / 右ドラッグ: 移動",
                   foreground="#555").pack(side="left", padx=8)
 
         self.canvas = tk.Canvas(mid, width=820, height=620, bg="#202020", highlightthickness=0,
@@ -188,8 +190,10 @@ class App:
         c.bind("<Leave>", lambda e: self.pixel_info.set(""))
         c.bind("<Configure>", lambda e: self._debounce("redraw", 80, self.show_image))
         ttk.Label(mid, textvariable=self.pixel_info, foreground="#333").grid(row=3, column=0, columnspan=2, sticky="w")
-        ttk.Label(mid, text="緑 = 測った根 (根元→先端)  黄 = 測定範囲 (点線で左右を分ける)  "
-                            "水色 = 10 cm の印  橙 = 採用しなかった候補",
+        ttk.Label(mid, text="緑 = 測った根  橙 = 他の候補  赤点線 = 除外した線  黄 = 測定範囲 (点線で左右を分ける)  "
+                            "水色 = 10 cm の印\n"
+                            "線をクリック: 緑なら除外 / 橙なら採用    黄色の枠: 辺をドラッグで伸縮、内側をドラッグで移動、"
+                            "外側をドラッグで新しく囲む",
                   foreground="#555").grid(row=4, column=0, columnspan=2, sticky="w")
 
         # 右: 結果と設定
@@ -205,8 +209,21 @@ class App:
         ttk.Label(rf, textvariable=self.res_roi).grid(row=2, column=0, columnspan=2, sticky="w", padx=4)
         ttk.Label(rf, textvariable=self.res_note, foreground="#c03020", wraplength=330).grid(
             row=3, column=0, columnspan=2, sticky="w", padx=4)
-        self.btn_auto_roi = ttk.Button(rf, text="測定範囲を自動に戻す", command=self.reset_roi, state="disabled")
-        self.btn_auto_roi.grid(row=4, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 4))
+        ef = ttk.Frame(rf)
+        ef.grid(row=4, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        for j, t in enumerate(("X", "Y", "幅", "高さ")):
+            ttk.Label(ef, text=t).grid(row=0, column=2 * j, padx=(4 if j else 0, 1))
+            sp = ttk.Spinbox(ef, from_=0, to=100000, increment=5, width=6, textvariable=self.roi_vars[j])
+            sp.grid(row=0, column=2 * j + 1)
+            sp.bind("<Return>", lambda e: self.apply_typed_roi())
+        bf = ttk.Frame(rf)
+        bf.grid(row=5, column=0, columnspan=2, sticky="ew", padx=4, pady=(2, 4))
+        ttk.Button(bf, text="この数値で再計測", command=self.apply_typed_roi).pack(side="left")
+        ttk.Button(bf, text="全画像に使う", command=self.roi_to_all).pack(side="left", padx=2)
+        self.btn_auto_roi = ttk.Button(bf, text="自動に戻す", command=self.reset_roi, state="disabled")
+        self.btn_auto_roi.pack(side="left")
+        self.btn_undo_pick = ttk.Button(rf, text="根の選び直しを取り消す", command=self.reset_choice, state="disabled")
+        self.btn_undo_pick.grid(row=6, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 4))
 
         pf = ttk.LabelFrame(right, text="設定ファイル (計測条件の保存/読込)")
         ttk.Button(pf, text="設定を保存…", command=self.save_preset).grid(row=0, column=0, sticky="ew", padx=2)
@@ -382,7 +399,8 @@ class App:
         new = [p for p in paths if p not in self.items]
         for p in new:
             self.files.append(p)
-            self.items[p] = {"status": "待ち", "data": None, "error": None, "roi": None}
+            self.items[p] = {"status": "待ち", "data": None, "error": None, "roi": self.fixed_roi,
+                             "force": {}, "excl": set()}
             self.tree.insert("", "end", iid=str(p), text=p.name, values=("", "", "待ち"))
         if new and self.cur is None:
             self.tree.selection_set(str(new[0]))
@@ -497,6 +515,7 @@ class App:
                         it = self.items[p]
                         it["data"], it["error"] = r, err
                         it["status"] = "エラー" if err else ("印なし" if not r["mark"] else "OK")
+                        self.apply_choice(it)
                         self.update_row(p)
                         if p == self.cur:
                             self.show_result()
@@ -541,7 +560,8 @@ class App:
         if it["data"] and it["status"] not in ("待ち", "計測中"):
             sides = {row.get("side"): row for row in it["data"]["rows"]}
             lv, rv = (self.length_text(sides.get(k)) for k in ("左", "右"))
-        state = it["status"] + (" (範囲指定)" if it["roi"] and it["status"] == "OK" else "")
+        tags = [t for t, on in (("範囲", it["roi"]), ("手動", it["force"] or it["excl"])) if on]
+        state = it["status"] + (f" ({'・'.join(tags)})" if tags and it["status"] in ("OK", "印なし") else "")
         self.tree.item(str(p), values=(lv, rv, state),
                        tags=("ng",) if it["status"] in ("エラー", "印なし") else ())
 
@@ -556,6 +576,10 @@ class App:
         it = self.items.get(self.cur) if self.cur else None
         d = it["data"] if it else None
         self.btn_auto_roi.configure(state="normal" if it and it["roi"] else "disabled")
+        self.btn_undo_pick.configure(state="normal" if it and (it["force"] or it["excl"]) else "disabled")
+        if it and (it["roi"] or d):
+            for var, v in zip(self.roi_vars, it["roi"] or d["roi"]):
+                var.set(str(int(v)))
         if not it or not d:
             msg = "計測待ち…" if it and it["status"] in ("待ち", "計測中") else "—"
             self.res_left.set(f"左: {msg}")
@@ -584,6 +608,8 @@ class App:
             notes.append("緑テープの黒線が見つからないため mm は出せません (px のみ)。")
         if d["roi_from"].startswith("画像全体") and not it["roi"]:
             notes.append("水槽が見つからないので画像全体を測りました。画像上を左ドラッグで範囲を指定してください。")
+        if it["force"] or it["excl"]:
+            notes.append("線をクリックして選び直した結果です。")
         if any(r["length_px"] == "" for r in d["rows"]):
             notes.append("根が見つからない側があります (育成不良なら問題ありません)。")
         self.res_note.set("\n".join(notes))
@@ -694,10 +720,16 @@ class App:
             lx, ly = self._c(x1 + 25, (y1 + y2) / 2)
             self._label(lx, ly, f"10 cm\n{d['mark']['length_px']:.0f} px", MARK_COLOR)
         picked_ids = {id(p) for p in d["picked"]}
-        if self.show_cands.get():
-            for cand in d["cands"]:
-                if id(cand) not in picked_ids and len(cand["path"]) > 1:
-                    c.create_line(*self._path_coords(cand["path"]), fill=CAND_COLOR, width=1, tags="ov")
+        cand_ids = {id(p) for p in d["cands"]}
+        for ln in d.get("lines", d["cands"]):
+            if id(ln) in picked_ids or len(ln["path"]) < 2:
+                continue
+            if line_key(ln) in it["excl"]:
+                c.create_line(*self._path_coords(ln["path"]), fill="#ff4040", width=2, dash=(4, 3), tags="ov")
+            elif self.show_cands.get():
+                main = id(ln) in cand_ids
+                c.create_line(*self._path_coords(ln["path"]), fill=CAND_COLOR if main else "#b07040",
+                              width=2 if main else 1, tags="ov")
         rows = {row.get("side"): row for row in d["rows"]}
         for p in d["picked"]:
             if len(p["path"]) > 1:
@@ -771,44 +803,255 @@ class App:
             return
         w, h = self.img.size
         ix, iy = self._img_xy(e)
-        if 0 <= ix < w and 0 <= iy < h:
-            self.pixel_info.set(f"カーソル位置: X={int(ix)}  Y={int(iy)}")
-        else:
-            self.pixel_info.set("")
+        info = f"カーソル位置: X={int(ix)}  Y={int(iy)}" if 0 <= ix < w and 0 <= iy < h else ""
+        cursor = "crosshair"
+        if not self.drag:
+            ln, side = self.hit_line(e)
+            if ln is not None:
+                cursor = "hand2"
+                picked = any(ln is p for p in self.items[self.cur]["data"]["picked"])
+                info += ("   ← クリックでこの線を除外" if picked else f"   ← クリックでこの線を「{side}」の根にする")
+            else:
+                mode = self.roi_mode(e)
+                if mode == "move":
+                    cursor = "fleur"
+                    info += "   ← ドラッグで枠を移動"
+                elif isinstance(mode, set):
+                    cursor = ("sizing" if len(mode) == 2 else
+                              "sb_h_double_arrow" if mode & {"l", "r"} else "sb_v_double_arrow")
+                    info += "   ← ドラッグで枠の辺を動かす"
+        self.canvas.configure(cursor=cursor)
+        self.pixel_info.set(info)
 
-    # ---------- 測定範囲を手で指定し直す ----------
+    # ---------- 測定範囲 (黄色の枠) を手で直す ----------
+    def cur_roi(self):
+        it = self.items.get(self.cur) if self.cur else None
+        if not it:
+            return None
+        if it["roi"]:
+            return it["roi"]
+        return it["data"]["roi"] if it["data"] else None
+
+    def roi_mode(self, e):
+        """カーソルが枠のどこにあるか: 辺の集合 {"l","r","t","b"} / "move" (内側) / "new" (外側)。"""
+        roi = self.cur_roi()
+        if roi is None:
+            return "new"
+        x, y, w, h = roi
+        (x0, y0), (x1, y1) = self._c(x, y), self._c(x + w, y + h)
+        tol = 7
+        in_x, in_y = x0 - tol <= e.x <= x1 + tol, y0 - tol <= e.y <= y1 + tol
+        edges = set()
+        if in_y and abs(e.x - x0) <= tol:
+            edges.add("l")
+        elif in_y and abs(e.x - x1) <= tol:
+            edges.add("r")
+        if in_x and abs(e.y - y0) <= tol:
+            edges.add("t")
+        elif in_x and abs(e.y - y1) <= tol:
+            edges.add("b")
+        if edges:
+            return edges
+        if x0 < e.x < x1 and y0 < e.y < y1:
+            return "move"
+        return "new"
+
     def on_press(self, e):
-        if self.img is not None and self.cur is not None:
-            self.drag = self._img_xy(e)
-
-    def on_motion(self, e):
-        if not self.drag:
+        if self.img is None or self.cur is None:
             return
-        self.canvas.delete("drag")
-        self.canvas.create_rectangle(*self._c(*self.drag), e.x, e.y, outline=ROI_COLOR, width=2,
-                                     dash=(6, 3), tags="drag")
+        self.drag = {"sx": e.x, "sy": e.y, "start": self._img_xy(e), "mode": self.roi_mode(e),
+                     "roi": self.cur_roi(), "moved": False}
 
-    def on_release(self, e):
-        if not self.drag:
-            return
-        self.canvas.delete("drag")
-        (x0, y0), (x1, y1) = self.drag, self._img_xy(e)
-        self.drag = None
+    def _drag_roi(self, e):
+        dg = self.drag
+        (ax, ay), (bx, by) = dg["start"], self._img_xy(e)
+        mode, roi = dg["mode"], dg["roi"]
         w, h = self.img.size
+        if mode == "new" or roi is None:
+            x0, x1, y0, y1 = ax, bx, ay, by
+        else:
+            x0, y0, x1, y1 = roi[0], roi[1], roi[0] + roi[2], roi[1] + roi[3]
+            dx, dy = bx - ax, by - ay
+            if mode == "move":   # 大きさを保ったまま画像の中に収める
+                bw, bh = x1 - x0, y1 - y0
+                x0 = min(max(x0 + dx, 0), w - bw)
+                y0 = min(max(y0 + dy, 0), h - bh)
+                x1, y1 = x0 + bw, y0 + bh
+            else:
+                if "l" in mode:
+                    x0 += dx
+                if "r" in mode:
+                    x1 += dx
+                if "t" in mode:
+                    y0 += dy
+                if "b" in mode:
+                    y1 += dy
         x0, x1 = sorted((min(max(x0, 0), w), min(max(x1, 0), w)))
         y0, y1 = sorted((min(max(y0, 0), h), min(max(y1, 0), h)))
-        if x1 - x0 < 30 or y1 - y0 < 30:
+        return int(round(x0)), int(round(y0)), int(round(x1 - x0)), int(round(y1 - y0))
+
+    def on_motion(self, e):
+        dg = self.drag
+        if not dg:
             return
-        roi = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
-        self.items[self.cur]["roi"] = roi
-        self.enqueue([self.cur])
+        if not dg["moved"] and abs(e.x - dg["sx"]) + abs(e.y - dg["sy"]) < 5:
+            return
+        dg["moved"] = True
+        x, y, w, h = self._drag_roi(e)
+        self.canvas.delete("drag")
+        self.canvas.create_rectangle(*self._c(x, y), *self._c(x + w, y + h), outline="#ffffff", width=2,
+                                     dash=(6, 3), tags="drag")
+        self.canvas.create_line(*self._c(x + w / 2, y), *self._c(x + w / 2, y + h), fill="#ffffff",
+                                dash=(2, 4), tags="drag")
+        for var, v in zip(self.roi_vars, (x, y, w, h)):
+            var.set(str(v))
+
+    def on_release(self, e):
+        dg, self.drag = self.drag, None
+        if not dg:
+            return
+        self.canvas.delete("drag")
+        if not dg["moved"]:          # クリック: 線を採用・除外する
+            self.click_line(e)
+            return
+        roi = self._drag_roi_from(dg, e)
+        if roi[2] < 30 or roi[3] < 30:
+            self.show_result()
+            return
+        self.set_roi(roi)
+
+    def _drag_roi_from(self, dg, e):
+        self.drag = dg
+        try:
+            return self._drag_roi(e)
+        finally:
+            self.drag = None
+
+    def set_roi(self, roi, paths=None):
+        paths = paths or [self.cur]
+        for p in paths:
+            self.items[p]["roi"] = tuple(int(v) for v in roi)
+        self.enqueue(paths)
         self.show_result()
 
+    def apply_typed_roi(self):
+        if self.cur is None:
+            return
+        try:
+            x, y, w, h = (int(float(v.get())) for v in self.roi_vars)
+        except ValueError:
+            messagebox.showerror(APP_NAME, "X / Y / 幅 / 高さ には数値を入力してください")
+            return
+        if w < 30 or h < 30:
+            messagebox.showerror(APP_NAME, "幅と高さは 30 以上にしてください")
+            return
+        self.set_roi((x, y, w, h))
+
+    def roi_to_all(self):
+        roi = self.cur_roi()
+        if roi is None:
+            return
+        if not messagebox.askyesno(APP_NAME, f"測定範囲 X={roi[0]} Y={roi[1]} 幅={roi[2]} 高さ={roi[3]} を、"
+                                             "リストの全画像とこれから追加する画像に使いますか?\n"
+                                             "(カメラの位置を固定して撮っている場合に便利です)"):
+            return
+        shape = self.items[self.cur]["data"]["shape"] if self.items[self.cur]["data"] else None
+        same = [p for p in self.files if not self.items[p]["data"] or self.items[p]["data"]["shape"] == shape]
+        self.fixed_roi = tuple(int(v) for v in roi)
+        self.set_roi(roi, same)
+        if len(same) < len(self.files):
+            messagebox.showinfo(APP_NAME, f"画像の大きさ (画素数) が違う {len(self.files) - len(same)} 枚には"
+                                          "使わず、自動の範囲のままにしました。")
+
     def reset_roi(self):
-        if self.cur in self.items:
-            self.items[self.cur]["roi"] = None
-            self.enqueue([self.cur])
+        if self.cur not in self.items:
+            return
+        paths = [self.cur]
+        if self.fixed_roi and messagebox.askyesno(APP_NAME, "全画像の測定範囲を自動に戻しますか?\n"
+                                                            "(「いいえ」ならこの画像だけ戻します)"):
+            self.fixed_roi = None
+            paths = list(self.files)
+        for p in paths:
+            self.items[p]["roi"] = None
+        self.enqueue(paths)
+        self.show_result()
+
+    # ---------- 線をクリックして根を選び直す ----------
+    def hit_line(self, e):
+        """カーソルの近くにある線 (根の候補) と、その線がどちら側か。"""
+        it = self.items.get(self.cur) if self.cur else None
+        if self.img is None or not it or not it["data"] or it["status"] in ("待ち", "計測中"):
+            return None, None
+        d = it["data"]
+        ix, iy = self._img_xy(e)
+        best, bd = None, 8 / self.scale
+        for ln in d.get("lines", d["cands"]):
+            pts = np.asarray(ln["path"], float)
+            if len(pts) < 2:
+                continue
+            dist = np.hypot(pts[:, 0] - iy, pts[:, 1] - ix).min()
+            if dist < bd:
+                best, bd = ln, dist
+        if best is None:
+            return None, None
+        return best, ("左" if best["base"][1] < d["split"] else "右")
+
+    def click_line(self, e):
+        ln, side = self.hit_line(e)
+        if ln is None:
+            return
+        it = self.items[self.cur]
+        k = line_key(ln)
+        if any(ln is p for p in it["data"]["picked"]):     # 緑 → 除外
+            it["excl"].add(k)
+            it["force"].pop(side, None)
+        else:                                              # 橙・除外済み → この側の根として採用
+            it["excl"].discard(k)
+            it["force"][side] = k
+        self.apply_choice(it)
+        self.update_row(self.cur)
+        self.show_result()
+        self.draw_overlay()
+
+    def reset_choice(self):
+        it = self.items.get(self.cur)
+        if it:
+            it["force"], it["excl"] = {}, set()
+            self.apply_choice(it)
+            self.update_row(self.cur)
             self.show_result()
+            self.draw_overlay()
+
+    def apply_choice(self, it):
+        """自動の選び方に、クリックで指定した採用・除外を反映して左右の根を決め直す。"""
+        d = it["data"]
+        if not d or not d["rows"] or "side" not in d["rows"][0]:
+            return
+        lines = d.get("lines", d["cands"])
+        scale, split = d["scale"], d["split"]
+        picked = []
+        for row in d["rows"]:
+            side = row["side"]
+            on_side = (lambda c: c["base"][1] < split) if side == "左" else (lambda c: c["base"][1] >= split)
+            best, manual = None, False
+            if side in it["force"]:
+                best = next((c for c in lines if line_key(c) == it["force"][side]), None)
+                manual = best is not None
+            if best is None:
+                best = max((c for c in d["cands"] if on_side(c) and line_key(c) not in it["excl"]),
+                           key=lambda c: c["length"], default=None)
+            row.update(length_px="", length_mm="", base_x="", base_y="", tip_x="", tip_y="", note="検出なし")
+            if best is not None:
+                best["side"] = side
+                picked.append(best)
+                L = float(best["length"])
+                row.update(length_px=round(L, 1), length_mm=round(L / scale, 2) if scale else "",
+                           base_x=int(best["base"][1]), base_y=int(best["base"][0]),
+                           tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]),
+                           note="クリックで選択" if manual else "")
+            elif any(line_key(c) in it["excl"] for c in d["cands"] if on_side(c)):
+                row["note"] = "検出なし (除外後)"
+        d["picked"] = picked
 
     # ---------- 取り出し ----------
     HEADER = ["画像", "左_mm", "右_mm", "左_px", "右_px", "10cm印_px", "px_per_mm", "mm_per_px",
@@ -825,6 +1068,9 @@ class App:
             L, R = sides.get("左", {}), sides.get("右", {})
             first = d["rows"][0]
             notes = [f"{k}: 検出なし" for k, row in (("左", L), ("右", R)) if row.get("length_px", "") == ""]
+            notes += [f"{k}: クリックで選択" for k, row in (("左", L), ("右", R)) if row.get("note") == "クリックで選択"]
+            if it["excl"]:
+                notes.append(f"除外した線 {len(it['excl'])} 本")
             if not d["mark"]:
                 notes.insert(0, "10cmの印が見つからない")
             x, y, w, h = d["roi"]
@@ -911,6 +1157,11 @@ class App:
         self.gen += 1
         self.save_last()
         self.root.destroy()
+
+
+def line_key(c):
+    """線を見分ける印 (根元と先端の座標)。再計測しても同じ線なら同じになる。"""
+    return (int(c["base"][0]), int(c["base"][1]), int(c["tip"][0]), int(c["tip"][1]))
 
 
 def render_check(path: Path, d: dict) -> Image.Image:
