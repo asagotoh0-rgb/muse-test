@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>根の長さ測定</title>
+<meta name="claude:search" content="植物の根の画像を読み込み、長さを測るブラウザツール。ImageJ のセグメントラインのようにクリックで根をなぞる手動トレースと、二値化と細線化による自動測定ができる。定規で mm を校正し、結果を表にまとめて Excel に貼り付けられる。暗い作業画面に緑のアクセント。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+/* VOICE: 実験ノートの横に置く道具。静かで正確、説明は短く。
+   IDEA: 黒い画用紙の上の根を、ルーペと定規で測る作業台。
+   PICTURE: 画像そのものが主役。暗い台の上に根と、測った線が緑で浮かぶ。
+   COLOUR and TYPE: 台は墨色、根を測る線は若葉色、注意だけ朱色。Noto Sans JP、数値は等幅数字。
+   LAYOUT: 左に大きな作業台、右に手順順のパネル。600px 未満は縦に積む。 */
+:root{color-scheme:light dark;--bg:light-dark(#f4f6f3,#121513);--panel:light-dark(#ffffff,#1a1e1b);--ink:light-dark(#18201b,#e6ebe6);--mute:light-dark(#5d6a61,#9aa69d);--line:light-dark(#dde3dd,#2c332e);--leaf:#5fd068;--leafInk:light-dark(#1f7a2b,#7fe088);--red:#ff5a3c;--stage:#0b0d0c}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Noto Sans JP",system-ui,sans-serif;overflow-x:clip;font-variant-numeric:tabular-nums}
+h1{font-size:20px;margin:0;font-weight:700;line-height:1.1}
+h2{font-size:15px;margin:0 0 8px;font-weight:700}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px max(2vw,14px);border-bottom:1px solid var(--line)}
+header p{margin:0;color:var(--mute);font-size:13px}
+.app{display:grid;grid-template-columns:minmax(0,1fr) 360px;height:calc(100vh - 54px);min-height:560px}
+.work{display:flex;flex-direction:column;min-height:0;background:var(--stage)}
+.tools{display:flex;flex-wrap:wrap;gap:6px;padding:8px;align-items:center;background:#151917;border-bottom:1px solid #222a25}
+.tools button{background:#222a25;color:#dfe6e0;border-color:#2f3933}
+.tools button[aria-pressed=true]{background:var(--leaf);color:#0b1a0d;border-color:var(--leaf)}
+.tools .info{color:#9aa69d;font-size:13px;margin-left:auto;padding:0 6px}
+.stage{position:relative;flex:1;min-height:0;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.empty{position:absolute;inset:0;display:grid;place-content:center;text-align:center;gap:14px;color:#c9d2cb;padding:20px}
+.empty b{font-size:22px;color:#fff}
+.stage.drag{outline:3px dashed var(--leaf);outline-offset:-10px}
+.hud{position:absolute;left:10px;bottom:10px;background:#000c;color:#e6ebe6;padding:4px 10px;border-radius:6px;font-size:13px;pointer-events:none}
+aside{background:var(--panel);border-left:1px solid var(--line);overflow-y:auto}
+section{padding:14px 16px;border-bottom:1px solid var(--line)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+label{font-size:13px;color:var(--mute)}
+input[type=number],input[type=text],select{font:inherit;font-size:16px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);width:7em}
+input[type=range]{flex:1;accent-color:var(--leaf)}
+button{font:inherit;font-size:14px;min-height:36px;padding:4px 12px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button.go{background:var(--leaf);color:#0b1a0d;border-color:var(--leaf);font-weight:700}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--leaf);outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+.big{font-size:30px;font-weight:700;line-height:1.1;color:var(--leafInk)}
+.big small{font-size:14px;color:var(--mute);font-weight:400}
+.note{font-size:12.5px;color:var(--mute);margin:4px 0}
+kbd{font:12px ui-monospace,monospace;border:1px solid var(--line);border-radius:4px;padding:0 4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:5px 4px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+td.n,th.n{text-align:right}
+td input{width:100%;font-size:14px;padding:3px 5px}
+tr.sel td{background:color-mix(in srgb,var(--leaf) 18%,transparent)}
+tfoot td{font-weight:700;border-bottom:0}
+.x{min-height:28px;padding:0 8px;color:var(--mute)}
+.scroll{overflow-x:auto}
+.warn{color:var(--red)}
+@media(max-width:900px){.app{grid-template-columns:1fr;height:auto}.work{height:72vh}aside{border-left:0}}
+</style>
+</head>
+<body>
+<header><h1>根の長さ測定</h1><p>画像を読み込み → 定規でスケール校正 → 根をなぞる、または自動測定</p></header>
+<div class="app">
+  <div class="work">
+    <div class="tools" role="toolbar" aria-label="操作モード">
+      <button data-mode="trace" aria-pressed="true" title="T">トレース</button>
+      <button data-mode="pan" aria-pressed="false" title="H">移動</button>
+      <button data-mode="calib" aria-pressed="false" title="C">スケール校正</button>
+      <button data-mode="roi" aria-pressed="false" title="R">測定範囲</button>
+      <button id="fit" title="F">全体表示</button>
+      <span class="info" id="zoom"></span>
+    </div>
+    <div class="stage" id="stage">
+      <canvas id="cv"></canvas>
+      <div class="empty" id="empty">
+        <b>根の画像をここにドロップ</b>
+        <span>JPEG・PNG・TIFF 以外の形式は、ブラウザが対応していれば読み込めます</span>
+        <div class="row" style="justify-content:center">
+          <label class="go" style="display:inline-block"><input type="file" id="file2" accept="image/*" multiple hidden><span class="go" style="background:var(--leaf);color:#0b1a0d;padding:9px 14px;border-radius:6px;font-weight:700;cursor:pointer">画像を選ぶ</span></label>
+          <button id="sample">サンプル画像で試す</button>
+        </div>
+      </div>
+      <div class="hud" id="hud" hidden></div>
+    </div>
+  </div>
+  <aside>
+    <section>
+      <h2>1. 画像</h2>
+      <div class="row"><input type="file" id="file" accept="image/*" multiple style="font-size:13px;max-width:100%"></div>
+      <div class="row"><label for="imgsel">表示中</label><select id="imgsel" style="flex:1;width:auto"></select><button id="sample2">作例</button></div>
+    </section>
+    <section>
+      <h2>2. スケール</h2>
+      <div class="big" id="scaleTxt">未設定</div>
+      <div class="row"><label for="pxmm">1 mm =</label><input type="number" id="pxmm" step="0.01" min="0"><label>px</label></div>
+      <p class="note">「スケール校正」を選び、定規の上で 2 点をクリック → 実際の長さを入力。スキャナなら px/mm = dpi ÷ 25.4（600 dpi で 23.62）。</p>
+      <div class="row" id="calibBox" hidden><label for="calmm">線の長さ</label><input type="number" id="calmm" value="10" step="0.1" min="0"><label>mm</label><button class="go" id="calset">設定</button></div>
+    </section>
+    <section>
+      <h2>3. 手動トレース</h2>
+      <p class="note">根に沿ってクリックで点を打つ。<kbd>ダブルクリック</kbd> か <kbd>Enter</kbd> で確定、<kbd>Backspace</kbd> で 1 点戻す、<kbd>Esc</kbd> で中止。ホイールで拡大、右ドラッグか <kbd>Space</kbd>+ドラッグで移動。</p>
+      <div class="big" id="curLen">0 <small>mm</small></div>
+    </section>
+    <section>
+      <h2>4. 自動測定</h2>
+      <p class="note">明るい根を抜き出し、中心線をたどって長さを出します。定規やラベルが写っていれば「測定範囲」で四角く囲んで除外してください。細い側根が赤線から漏れるときはしきい値を下げます。</p>
+      <div class="row"><label for="thr" style="width:5.5em">しきい値</label><input type="range" id="thr" min="1" max="254" value="80"><span id="thrv" style="width:2.5em;text-align:right">80</span></div>
+      <div class="row"><button id="otsu">自動しきい値</button><label><input type="checkbox" id="inv"> 背景が明るい</label><label><input type="checkbox" id="blur" checked> ぼかし</label></div>
+      <div class="row"><label for="minsz">ゴミ除去</label><input type="number" id="minsz" value="100" min="0"><label>px 未満</label></div>
+      <div class="row"><label for="step">折れ線の間隔</label><input type="number" id="step" value="5" min="1" max="30"><label>px</label></div>
+      <div class="row"><button class="go" id="run" disabled>解析</button><label><input type="checkbox" id="showov" checked> 抽出部分を表示</label></div>
+      <div id="autoRes" hidden>
+        <div class="big" id="autoLen"></div>
+        <p class="note" id="autoInfo"></p>
+        <button id="autoAdd">結果に追加</button>
+      </div>
+    </section>
+    <section>
+      <h2>結果</h2>
+      <div class="scroll"><table id="tbl"><thead><tr><th>画像</th><th>名前</th><th class="n">mm</th><th class="n">px</th><th></th></tr></thead><tbody></tbody><tfoot></tfoot></table></div>
+      <p class="note" id="noRows">まだ測定がありません</p>
+      <div class="row"><button id="copyTsv">Excel 用にコピー</button><button id="copyCsv">CSV をコピー</button><button id="clear">全削除</button></div>
+      <p class="note" id="msg" aria-live="polite"></p>
+    </section>
+  </aside>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d'),stage=$('stage');
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const store={get(k,d){try{const v=localStorage.getItem('rootlen:'+k);return v?JSON.parse(v):d}catch{return d}},set(k,v){try{localStorage.setItem('rootlen:'+k,JSON.stringify(v))}catch{}}};
+const S={imgs:new Map(),name:'',img:null,W:0,H:0,gray:null,v:{s:1,x:0,y:0},mode:'trace',pxmm:store.get('pxmm',0),
+  cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),sel:null,mouse:null,space:false,nextId:1};
+S.nextId=S.rows.reduce((m,r)=>Math.max(m,r.id+1),1);
+const save=()=>{store.set('rows',S.rows);store.set('pxmm',S.pxmm)};
+const fmt=(v,d=2)=>Number.isFinite(v)?v.toFixed(d):'';
+const mm=px=>S.pxmm>0?px/S.pxmm:NaN;
+const plen=p=>{let L=0;for(let i=1;i<p.length;i++)L+=Math.hypot(p[i][0]-p[i-1][0],p[i][1]-p[i-1][1]);return L};
+const toImg=(sx,sy)=>[(sx-S.v.x)/S.v.s,(sy-S.v.y)/S.v.s];
+const toScr=(x,y)=>[x*S.v.s+S.v.x,y*S.v.s+S.v.y];
+const say=t=>{$('msg').textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$('msg').textContent='',4000)};
+
+/* ---------- 画像読み込み ---------- */
+function addImage(name,img){S.imgs.set(name,img);const o=document.createElement('option');o.value=name;o.textContent=name;$('imgsel').append(o);if(!S.img)show(name)}
+function show(name){
+  S.name=name;S.img=S.imgs.get(name);S.W=S.img.naturalWidth||S.img.width;S.H=S.img.naturalHeight||S.img.height;
+  S.gray=null;S.auto=null;S.ovc=null;S.roi=null;S.cur=[];S.calib=[];$('autoRes').hidden=true;
+  $('imgsel').value=name;$('empty').hidden=true;$('run').disabled=false;fit();
+}
+function loadFiles(files){
+  for(const f of files){if(!f.type.startsWith('image/')&&!/\.(tiff?|bmp)$/i.test(f.name))continue;
+    const url=URL.createObjectURL(f),im=new Image();
+    im.onload=()=>addImage(uniq(f.name),im);im.onerror=()=>say(f.name+' は読み込めませんでした（TIFF は PNG/JPEG に変換してください）');im.src=url}
+}
+const uniq=n=>{let k=n,i=2;while(S.imgs.has(k))k=n+' ('+i+++')';return k};
+$('file').onchange=e=>loadFiles(e.target.files);$('file2').onchange=e=>loadFiles(e.target.files);
+$('imgsel').onchange=e=>show(e.target.value);
+stage.addEventListener('dragover',e=>{e.preventDefault();stage.classList.add('drag')});
+stage.addEventListener('dragleave',()=>stage.classList.remove('drag'));
+stage.addEventListener('drop',e=>{e.preventDefault();stage.classList.remove('drag');loadFiles(e.dataTransfer.files)});
+
+/* サンプル：黒い紙の上の根と定規（12 px/mm） */
+const makeSample=()=>{
+  const c=document.createElement('canvas');c.width=1400;c.height=1000;const g=c.getContext('2d');
+  g.fillStyle='#141414';g.fillRect(0,0,1400,1000);
+  let seed=7;const r=()=>(seed=(seed*16807)%2147483647)/2147483647;
+  const root=(x,y,a,len,w,depth)=>{g.lineCap='round';g.strokeStyle=`rgb(${230-depth*12},${222-depth*12},${200-depth*12})`;
+    let px=x,py=y;for(let i=0;i<len;i+=6){a+=(r()-.5)*.18;const nx=px+Math.cos(a)*6,ny=py+Math.sin(a)*6;g.lineWidth=Math.max(2.4,w*(1-i/len*.6));g.beginPath();g.moveTo(px,py);g.lineTo(nx,ny);g.stroke();
+      if(depth<2&&r()<.035)root(nx,ny,a+(r()<.5?-1:1)*(.7+r()*.6),len*(.18+r()*.2),w*.5,depth+1);px=nx;py=ny}};
+  root(260,90,1.45,700,6,0);root(620,80,1.62,760,6.5,0);root(980,100,1.4,640,5.5,0);
+  g.fillStyle='#e8e4d8';g.fillRect(150,900,1100,60);g.fillStyle='#222';g.font='16px sans-serif';
+  for(let m=0;m<=85;m++){const x=180+m*12;g.fillRect(x,900,1.5,m%10?(m%5?12:20):30);if(m%10===0)g.fillText(m/10+'',x-4,952)}
+  const im=new Image();im.onload=()=>{addImage(uniq('サンプル（作例）.png'),im);say('作例の定規は 1 mm = 12 px です')};im.src=c.toDataURL();
+};
+$('sample').onclick=makeSample;$('sample2').onclick=makeSample;
+
+/* ---------- 表示 ---------- */
+let dpr=1;
+function resize(){dpr=devicePixelRatio||1;const r=stage.getBoundingClientRect();cv.width=Math.round(r.width*dpr);cv.height=Math.round(r.height*dpr);S.autoFit?fit():draw()}
+const ro=new ResizeObserver(resize);ro.observe(stage);
+function fit(){if(!S.img)return;const r=stage.getBoundingClientRect();const s=Math.min(r.width/S.W,r.height/S.H)*.96;S.autoFit=true;S.v={s,x:(r.width-S.W*s)/2,y:(r.height-S.H*s)/2};draw()}
+$('fit').onclick=fit;
+function line(pts,col,w,dash){if(pts.length<2)return;ctx.beginPath();pts.forEach(([x,y],i)=>{const[a,b]=toScr(x,y);i?ctx.lineTo(a,b):ctx.moveTo(a,b)});ctx.strokeStyle=col;ctx.lineWidth=w;ctx.setLineDash(dash||[]);ctx.stroke();ctx.setLineDash([])}
+function dots(pts,col){ctx.fillStyle=col;for(const[x,y]of pts){const[a,b]=toScr(x,y);ctx.beginPath();ctx.arc(a,b,3,0,7);ctx.fill()}}
+function draw(){
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,cv.width,cv.height);
+  if(!S.img){$('zoom').textContent='';return}
+  ctx.imageSmoothingEnabled=S.v.s<2;
+  ctx.drawImage(S.img,S.v.x,S.v.y,S.W*S.v.s,S.H*S.v.s);
+  if(S.ovc&&$('showov').checked)ctx.drawImage(S.ovc,S.v.x,S.v.y,S.W*S.v.s,S.H*S.v.s);
+  if(S.auto&&$('showov').checked)for(const ch of S.auto.chains)line(ch,'#ff5a3c',1.6);
+  if(S.roi){const[a,b]=toScr(S.roi[0],S.roi[1]);ctx.strokeStyle='#ffd24a';ctx.setLineDash([6,4]);ctx.lineWidth=1.5;ctx.strokeRect(a,b,S.roi[2]*S.v.s,S.roi[3]*S.v.s);ctx.setLineDash([])}
+  ctx.font='600 12px "Noto Sans JP",sans-serif';
+  for(const r of S.rows){if(r.img!==S.name||!r.pts)continue;const sel=r.id===S.sel;
+    line(r.pts,'#000a',sel?6:4.5);line(r.pts,sel?'#fff':'#5fd068',sel?3:2);
+    const[a,b]=toScr(...r.pts[r.pts.length-1]);const t=r.name;const w=ctx.measureText(t).width+8;
+    ctx.fillStyle='#000b';ctx.fillRect(a+6,b-9,w,18);ctx.fillStyle=sel?'#fff':'#9be7a1';ctx.fillText(t,a+10,b+4)}
+  if(S.cur.length){const p=S.mouse&&S.mode==='trace'?[...S.cur,S.mouse]:S.cur;line(p,'#000a',4.5);line(p,'#b7ff6a',2);dots(S.cur,'#b7ff6a')}
+  if(S.calib.length){const p=S.calib.length===1&&S.mouse?[S.calib[0],S.mouse]:S.calib;line(p,'#000',5);line(p,'#ffd24a',2,[8,4]);dots(S.calib,'#ffd24a')}
+  $('zoom').textContent=Math.round(S.v.s*100)+'%';
+}
+function hud(t){const h=$('hud');h.hidden=!t;h.textContent=t||''}
+
+/* ---------- 操作 ---------- */
+function setMode(m){S.mode=m;document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===m));
+  if(m!=='trace')S.cur=[];if(m!=='calib'){S.calib=[];$('calibBox').hidden=true}
+  stage.style.cursor=m==='pan'?'grab':'crosshair';updCur();draw()}
+document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+let drag=null;
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('pointerdown',e=>{
+  if(!S.img)return;cv.setPointerCapture(e.pointerId);
+  const pan=e.button===1||e.button===2||S.space||S.mode==='pan';
+  drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,roi:!pan&&S.mode==='roi'?toImg(e.offsetX,e.offsetY):null};
+});
+cv.addEventListener('pointermove',e=>{
+  if(!S.img)return;S.mouse=toImg(e.offsetX,e.offsetY);
+  if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;
+    if(drag.pan){S.v.x=drag.vx+dx;S.v.y=drag.vy+dy;S.autoFit=false}
+    else if(drag.roi&&drag.moved){const[a,b]=drag.roi,[c,d]=S.mouse;S.roi=clampRoi([Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)])}}
+  if(S.mode==='trace'&&S.cur.length)updCur();
+  else if(S.mode==='calib'&&S.calib.length===1)hud(fmt(Math.hypot(S.mouse[0]-S.calib[0][0],S.mouse[1]-S.calib[0][1]),1)+' px');
+  draw();
+});
+cv.addEventListener('pointerup',e=>{
+  const d=drag;drag=null;if(!d||d.pan||!S.img)return;
+  if(d.roi){if(!d.moved)S.roi=null;S.auto=null;S.ovc=null;$('autoRes').hidden=true;draw();return}
+  if(d.moved)return;
+  const p=toImg(e.offsetX,e.offsetY);
+  if(S.mode==='trace'){const last=S.cur[S.cur.length-1];
+    if(last&&Math.hypot(p[0]-last[0],p[1]-last[1])*S.v.s<4)return; S.cur.push(p);updCur()}
+  else if(S.mode==='calib'){if(S.calib.length>=2)S.calib=[];S.calib.push(p);
+    if(S.calib.length===2){$('calibBox').hidden=false;$('calmm').focus();hud(fmt(plen(S.calib),1)+' px → 長さ(mm)を入力')}}
+  else if(S.mode==='trace'||S.mode==='roi'){}
+  draw();
+});
+cv.addEventListener('dblclick',e=>{if(S.mode==='trace')finish()});
+cv.addEventListener('pointerleave',()=>{S.mouse=null;draw()});
+cv.addEventListener('wheel',e=>{if(!S.img)return;e.preventDefault();const k=Math.exp(-e.deltaY*.0015),s=Math.min(40,Math.max(.02,S.v.s*k));
+  const[ix,iy]=toImg(e.offsetX,e.offsetY);S.autoFit=false;S.v.s=s;S.v.x=e.offsetX-ix*s;S.v.y=e.offsetY-iy*s;draw()},{passive:false});
+const clampRoi=([x,y,w,h])=>{x=Math.max(0,Math.round(x));y=Math.max(0,Math.round(y));return[x,y,Math.min(S.W-x,Math.round(w)),Math.min(S.H-y,Math.round(h))]};
+
+function updCur(){
+  const p=S.mouse&&S.cur.length?[...S.cur,S.mouse]:S.cur,L=plen(p);
+  $('curLen').innerHTML=S.pxmm>0?fmt(mm(L))+' <small>mm（'+fmt(L,1)+' px）</small>':fmt(L,1)+' <small>px（スケール未設定）</small>';
+  hud(S.cur.length?$('curLen').textContent:'');
+}
+function finish(){
+  if(S.cur.length<2){S.cur=[];updCur();draw();return}
+  const n=S.rows.filter(r=>r.img===S.name).length+1;
+  S.rows.push({id:S.nextId++,img:S.name,name:'根'+n,kind:'手動',px:plen(S.cur),pts:S.cur.map(([x,y])=>[+x.toFixed(1),+y.toFixed(1)])});
+  S.cur=[];save();renderRows();updCur();draw();
+}
+addEventListener('keydown',e=>{
+  if(e.target.matches('input,select,textarea'))return;
+  const k=e.key;
+  if(k===' '){S.space=true;e.preventDefault();return}
+  if(k==='Enter')finish();
+  else if(k==='Escape'){S.cur=[];S.calib=[];$('calibBox').hidden=true;updCur();draw()}
+  else if(k==='Backspace'){e.preventDefault();if(S.cur.length){S.cur.pop();updCur();draw()}}
+  else if((e.ctrlKey||e.metaKey)&&k==='z'){const i=S.rows.map(r=>r.img).lastIndexOf(S.name);if(i>=0){S.rows.splice(i,1);save();renderRows();draw()}}
+  else if(k==='t'||k==='T')setMode('trace');else if(k==='h'||k==='H')setMode('pan');
+  else if(k==='c'||k==='C')setMode('calib');else if(k==='r'||k==='R')setMode('roi');else if(k==='f'||k==='F')fit();
+});
+addEventListener('keyup',e=>{if(e.key===' ')S.space=false});
+
+/* ---------- スケール ---------- */
+function setScale(v){S.pxmm=v>0?v:0;$('pxmm').value=S.pxmm?+S.pxmm.toFixed(3):'';
+  $('scaleTxt').innerHTML=S.pxmm?'1 mm = '+fmt(S.pxmm,2)+' <small>px</small>':'<span class="warn">未設定</span> <small>長さは px のみ</small>';
+  save();renderRows();updCur();showAuto()}
+$('pxmm').onchange=e=>setScale(+e.target.value);
+$('calset').onclick=()=>{const m=+$('calmm').value;if(S.calib.length===2&&m>0){setScale(plen(S.calib)/m);S.calib=[];$('calibBox').hidden=true;hud('');setMode('trace');say('スケールを設定しました')}};
+$('calmm').addEventListener('keydown',e=>{if(e.key==='Enter')$('calset').click()});
+
+/* ---------- 自動測定 ---------- */
+$('thr').oninput=e=>$('thrv').textContent=e.target.value;
+$('thr').onchange=()=>S.auto&&run();
+$('showov').onchange=draw;
+['inv','blur'].forEach(id=>$(id).onchange=()=>{S.gray=null;S.auto&&run()});
+function grayOf(){
+  if(S.gray)return S.gray;const{W,H}=S,c=document.createElement('canvas');c.width=W;c.height=H;const g=c.getContext('2d',{willReadFrequently:true});g.drawImage(S.img,0,0);
+  const d=g.getImageData(0,0,W,H).data,o=new Uint8Array(W*H),inv=$('inv').checked;
+  for(let i=0,j=0;j<o.length;i+=4,j++){const v=.299*d[i]+.587*d[i+1]+.114*d[i+2];o[j]=inv?255-v:v}
+  return S.gray=$('blur').checked?box(o,W,H):o;
+}
+function box(a,W,H){const t=new Uint8Array(a.length),o=new Uint8Array(a.length);
+  for(let y=0;y<H;y++){const r=y*W;for(let x=0;x<W;x++){const l=x?a[r+x-1]:a[r+x],m=a[r+x],n=x<W-1?a[r+x+1]:m;t[r+x]=(l+m+n)/3}}
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x,u=y?t[i-W]:t[i],dn=y<H-1?t[i+W]:t[i];o[i]=(u+t[i]+dn)/3}return o}
+const roiBox=()=>S.roi&&S.roi[2]>2&&S.roi[3]>2?S.roi:[0,0,S.W,S.H];
+function otsu(){const g=grayOf(),[x0,y0,w,h]=roiBox(),hist=new Float64Array(256);
+  for(let y=y0;y<y0+h;y++)for(let x=x0;x<x0+w;x++)hist[g[y*S.W+x]]++;
+  let tot=w*h,sum=0;for(let i=0;i<256;i++)sum+=i*hist[i];let sB=0,wB=0,best=0,t=80;
+  for(let i=0;i<256;i++){wB+=hist[i];if(!wB)continue;const wF=tot-wB;if(!wF)break;sB+=i*hist[i];const mB=sB/wB,mF=(sum-sB)/wF,v=wB*wF*(mB-mF)**2;if(v>best){best=v;t=i}}
+  return t}
+$('otsu').onclick=()=>{if(!S.img)return;const t=otsu();$('thr').value=t;$('thrv').textContent=t;run()};
+$('run').onclick=()=>run();
+function run(){if(!S.img)return;$('run').disabled=true;$('run').textContent='計算中…';setTimeout(()=>{try{analyze()}catch(err){say('解析に失敗しました: '+err.message)}$('run').disabled=false;$('run').textContent='解析'},30)}
+function analyze(){
+  const{W,H}=S,g=grayOf(),thr=+$('thr').value,minsz=+$('minsz').value||0,step=Math.max(1,+$('step').value||5);
+  const[x0,y0,w,h]=roiBox(),b=new Uint8Array(W*H);
+  for(let y=Math.max(1,y0);y<Math.min(H-1,y0+h);y++)for(let x=Math.max(1,x0);x<Math.min(W-1,x0+w);x++){const i=y*W+x;if(g[i]>thr)b[i]=1}
+  /* 小さな塊を除去 */
+  const lab=new Int32Array(W*H),q=new Int32Array(W*H);let pieces=0;
+  for(let i=0;i<b.length;i++){if(!b[i]||lab[i])continue;let qh=0,qt=0;q[qt++]=i;lab[i]=-1;
+    while(qh<qt){const p=q[qh++];for(const o of[-W-1,-W,-W+1,-1,1,W-1,W,W+1]){const n=p+o;if(b[n]&&!lab[n]){lab[n]=-1;q[qt++]=n}}}
+    if(qt<minsz)for(let k=0;k<qt;k++)b[q[k]]=0;else pieces++}
+  const mask=b.slice();
+  thin(b,W,H);
+  const chains=trace(b,W);let L=0;const simp=[];
+  for(const c of chains){const idx=[];for(let k=0;k<c.length;k+=step)idx.push(k);if(idx[idx.length-1]!==c.length-1)idx.push(c.length-1);
+    const pts=idx.map(k=>[c[k]%W+.5,(c[k]/W|0)+.5]);L+=plen(pts);simp.push(pts)}
+  S.auto={px:L,pieces,thr,chains:simp,roi:!!S.roi};
+  const oc=document.createElement('canvas');oc.width=W;oc.height=H;const og=oc.getContext('2d'),id=og.createImageData(W,H);
+  for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;id.data[j]=95;id.data[j+1]=208;id.data[j+2]=104;id.data[j+3]=95}
+  og.putImageData(id,0,0);S.ovc=oc;showAuto();draw();
+}
+function showAuto(){const a=S.auto;if(!a)return;$('autoRes').hidden=false;
+  $('autoLen').innerHTML=S.pxmm>0?fmt(mm(a.px))+' <small>mm</small>':fmt(a.px,0)+' <small>px</small>';
+  $('autoInfo').textContent=`${fmt(a.px,1)} px・${a.pieces} 個の塊・しきい値 ${a.thr}${a.roi?'・範囲指定あり':'・画像全体'}。赤線が測った中心線です。`}
+$('autoAdd').onclick=()=>{if(!S.auto)return;S.rows.push({id:S.nextId++,img:S.name,name:'自動（合計）',kind:'自動',px:S.auto.px,pts:null,thr:S.auto.thr});save();renderRows();say('結果に追加しました')};
+
+/* Zhang–Suen 細線化（前景の画素だけを毎回たどる） */
+function thin(b,W,H){
+  let pts=[];for(let i=0;i<b.length;i++)if(b[i])pts.push(i);
+  const del=[];let changed=true;
+  while(changed){changed=false;
+    for(let st=0;st<2;st++){del.length=0;
+      for(const i of pts){if(!b[i])continue;
+        const p2=b[i-W],p3=b[i-W+1],p4=b[i+1],p5=b[i+W+1],p6=b[i+W],p7=b[i+W-1],p8=b[i-1],p9=b[i-W-1];
+        const B=p2+p3+p4+p5+p6+p7+p8+p9;if(B<2||B>6)continue;
+        const A=(!p2&&p3)+(!p3&&p4)+(!p4&&p5)+(!p5&&p6)+(!p6&&p7)+(!p7&&p8)+(!p8&&p9)+(!p9&&p2);if(A!==1)continue;
+        if(st===0?(p2&&p4&&p6)||(p4&&p6&&p8):(p2&&p4&&p8)||(p2&&p6&&p8))continue;
+        del.push(i)}
+      for(const i of del)b[i]=0;if(del.length)changed=true}
+    pts=pts.filter(i=>b[i])}
+}
+/* 中心線を「端点・分岐の間の点列」に分ける。斜めは縦横で結べないときだけ隣とみなす */
+function trace(b,W){
+  const nb=(i,o)=>{let n=0;const N=b[i-W],So=b[i+W],E=b[i+1],Wt=b[i-1];
+    if(N)o[n++]=i-W;if(So)o[n++]=i+W;if(E)o[n++]=i+1;if(Wt)o[n++]=i-1;
+    if(b[i-W-1]&&!N&&!Wt)o[n++]=i-W-1;if(b[i-W+1]&&!N&&!E)o[n++]=i-W+1;
+    if(b[i+W-1]&&!So&&!Wt)o[n++]=i+W-1;if(b[i+W+1]&&!So&&!E)o[n++]=i+W+1;return n};
+  const px=[];for(let i=0;i<b.length;i++)if(b[i])px.push(i);
+  const deg=new Map(),tmp=[0,0,0,0,0,0,0,0];for(const i of px)deg.set(i,nb(i,tmp));
+  const seen=new Set(),chains=[],node=i=>deg.get(i)!==2;
+  const walk=(s,f)=>{const path=[s,f];let prev=s,cur=f;const o=[0,0,0,0,0,0,0,0];
+    while(!node(cur)){seen.add(cur);const n=nb(cur,o);let nx=-1;for(let k=0;k<n;k++)if(o[k]!==prev){nx=o[k];break}
+      if(nx<0)break;prev=cur;cur=nx;path.push(cur);if(cur===s||(seen.has(cur)&&!node(cur)))break}
+    return path};
+  const o=[0,0,0,0,0,0,0,0];
+  for(const i of px){if(!node(i))continue;const n=nb(i,o).valueOf();const ns=o.slice(0,n);
+    for(const q of ns){if(node(q)){if(i<q)chains.push([i,q])}else if(!seen.has(q))chains.push(walk(i,q))}}
+  for(const i of px)if(!node(i)&&!seen.has(i)){seen.add(i);nb(i,o);chains.push(walk(i,o[0]))}
+  return chains;
+}
+
+/* ---------- 結果 ---------- */
+function renderRows(){
+  const tb=$('tbl').tBodies[0];$('noRows').hidden=S.rows.length>0;
+  tb.innerHTML=S.rows.map(r=>`<tr data-id="${r.id}" class="${r.id===S.sel?'sel':''}"><td title="${esc(r.img)}" style="max-width:7em;overflow:hidden;text-overflow:ellipsis">${esc(r.img)}</td><td><input value="${esc(r.name)}" aria-label="名前"></td><td class="n">${fmt(mm(r.px))}</td><td class="n">${fmt(r.px,1)}</td><td><button class="x" aria-label="削除">×</button></td></tr>`).join('');
+  const man=S.rows.filter(r=>r.img===S.name&&r.kind==='手動'),tot=man.reduce((s,r)=>s+r.px,0);
+  $('tbl').tFoot.innerHTML=man.length?`<tr><td colspan="2">この画像の手動合計（${man.length} 本）</td><td class="n">${fmt(mm(tot))}</td><td class="n">${fmt(tot,1)}</td><td></td></tr>`:'';
+}
+$('tbl').addEventListener('click',e=>{const tr=e.target.closest('tr[data-id]');if(!tr)return;const id=+tr.dataset.id;
+  if(e.target.closest('.x')){S.rows=S.rows.filter(r=>r.id!==id);save();renderRows();draw();return}
+  S.sel=S.sel===id?null:id;const r=S.rows.find(r=>r.id===id);if(r&&r.img!==S.name&&S.imgs.has(r.img))show(r.img);renderRows();draw()});
+$('tbl').addEventListener('change',e=>{const tr=e.target.closest('tr[data-id]');if(!tr)return;const r=S.rows.find(r=>r.id===+tr.dataset.id);if(r){r.name=e.target.value;save();draw()}});
+function table(sep){const q=v=>sep===','&&/[",\n]/.test(v)?'"'+String(v).replace(/"/g,'""')+'"':v;
+  return[['画像','名前','種類','長さ_mm','長さ_px','px_per_mm'],...S.rows.map(r=>[r.img,r.name,r.kind,fmt(mm(r.px),3),fmt(r.px,2),S.pxmm?fmt(S.pxmm,4):''])].map(a=>a.map(q).join(sep)).join('\n')}
+async function copy(t,msg){try{await navigator.clipboard.writeText(t);say(msg)}catch{const ta=document.createElement('textarea');ta.value=t;document.body.append(ta);ta.select();try{document.execCommand('copy');say(msg)}catch{say('コピーできませんでした')}ta.remove()}}
+$('copyTsv').onclick=()=>copy(table('\t'),'コピーしました。Excel に貼り付けできます');
+$('copyCsv').onclick=()=>copy(table(','),'CSV をコピーしました');
+$('clear').onclick=e=>{const b=e.target;if(b.dataset.arm){S.rows=[];save();renderRows();draw();b.textContent='全削除';delete b.dataset.arm;return}
+  b.dataset.arm=1;b.textContent='もう一度押すと削除';setTimeout(()=>{b.textContent='全削除';delete b.dataset.arm},3000)};
+
+setScale(S.pxmm);renderRows();updCur();
+}
+</script>
+</body>
+</html>
