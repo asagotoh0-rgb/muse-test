@@ -2,17 +2,18 @@
 """根の長さ一括測定スクリプト
 
 黒い背景（黒画用紙＋水）に写った明るい根の画像から、
-  二値化 → 小さなゴミ除去 → 細線化(スケルトン) → 長さ集計
-を行い、CSV と確認用オーバーレイ画像を出力する。
+  背景ムラ除去 → 二値化 → ゴミ除去 → 細線化 → 塊ごとに最長経路
+を求め、左右それぞれ最も長い根の長さを CSV に出力する。
 
 使い方の例:
-  python root_length.py images/ --px-per-mm 11.8 --out results.csv --overlay-dir overlays
-  python root_length.py a.jpg b.jpg --dpi 600 --roi 100,50,3000,2000 --per-root
+  python root_length.py images/ --px-per-mm 11.8 --roi 100,1000,1250,1100 --overlay-dir overlays
+  python root_length.py a.jpg --mode total   # 側根も含めた総延長
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import heapq
 import sys
 from pathlib import Path
 
@@ -109,62 +110,100 @@ def to_gray(img: np.ndarray) -> np.ndarray:
     return img_as_float(img)
 
 
-def analyze(path: Path, args) -> tuple[dict, list[dict], np.ndarray, np.ndarray]:
-    raw = io.imread(path)
-    gray = to_gray(raw)
-    if args.invert:
-        gray = 1.0 - gray
-    if args.blur > 0:
-        gray = filters.gaussian(gray, sigma=args.blur)
+def load_image(path: Path) -> np.ndarray:
+    """スマホ写真の回転情報(EXIF)を反映して読み込む。"""
+    try:
+        from PIL import Image, ImageOps
 
-    roi_mask = np.ones(gray.shape, bool)
-    if args.roi:
-        x, y, w, h = args.roi
-        roi_mask[:] = False
-        roi_mask[y:y + h, x:x + w] = True
+        with Image.open(path) as im:
+            return np.asarray(ImageOps.exif_transpose(im))
+    except Exception:
+        return io.imread(path)
+
+
+def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
+    """つながった塊ごとに「根元から最も遠い先端まで」の経路を求める。
+
+    根元は塊の中で最も上にある点（根は上から垂れ下がるため）。
+    そこから枝分かれをたどって最も遠い先端までの長さを「最も長い根」とする。
+    側根やヒゲは、主根より長くない限り無視される。
+    """
+    adj: dict[tuple, list] = {}
+    for k, ch in enumerate(chains):
+        a, b = tuple(ch[0]), tuple(ch[-1])
+        if a == b:
+            continue
+        L = chain_length(ch, step)
+        adj.setdefault(a, []).append((b, L, k))
+        adj.setdefault(b, []).append((a, L, k))
+
+    def sweep(src):
+        dist, prev, h = {src: 0.0}, {}, [(0.0, src)]
+        while h:
+            d, u = heapq.heappop(h)
+            if d > dist[u]:
+                continue
+            for v, L, k in adj[u]:
+                if d + L < dist.get(v, float("inf")):
+                    dist[v], prev[v] = d + L, (u, k)
+                    heapq.heappush(h, (d + L, v))
+        far = max(dist, key=dist.get)
+        return far, dist, prev
+
+    out, done = [], set()
+    for s in adj:
+        if s in done:
+            continue
+        _, dist0, _ = sweep(s)
+        done |= set(dist0)
+        a = min(dist0, key=lambda n: (n[0], n[1]))  # 最も上の点を根元とする
+        b, dist, prev = sweep(a)
+        pts, v = [], b
+        while v != a:  # b から a へ戻りながら点列をつなぐ
+            u, k = prev[v]
+            ch = chains[k]
+            seg = ch if tuple(ch[0]) == u else ch[::-1]
+            pts.append(seg)
+            v = u
+        path = np.concatenate(pts[::-1]) if pts else np.array([a])
+        out.append({"length": dist[b], "path": path, "base": path[0], "tip": path[-1]})
+    return out
+
+
+def analyze(path: Path, args) -> dict:
+    gray = to_gray(load_image(path))
+    H, W = gray.shape
+    work = 1.0 - gray if args.invert else gray
+    if args.blur > 0:
+        work = filters.gaussian(work, sigma=args.blur)
+
+    x, y, w, h = args.roi if args.roi else (0, 0, W, H)
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, W - x), min(h, H - y)
+    sub = work[y:y + h, x:x + w]
+    if args.background > 0:  # 映り込みなどゆっくり変わる明るさを差し引き、細く明るいものだけ残す
+        sub = morphology.white_tophat(sub, morphology.disk(args.background))
 
     if args.threshold == "otsu":
-        thr = float(filters.threshold_otsu(gray[roi_mask]))
+        thr = float(filters.threshold_otsu(sub))
     else:
         thr = float(args.threshold) / 255.0
-    mask = (gray > thr) & roi_mask
-    mask = remove_small(mask, args.min_size)
+    m = remove_small(sub > thr, args.min_size)
     if args.close > 0:
-        mask = morphology.closing(mask, morphology.disk(args.close)).astype(bool)
+        m = morphology.closing(m, morphology.disk(args.close)).astype(bool)
+    if args.roi and not args.keep_edge:  # 範囲の左右の端に触れる物（水槽の側面など）を除外
+        lab = measure.label(m, connectivity=2)
+        edge = np.unique(np.r_[lab[:, 0], lab[:, -1]])
+        m &= ~np.isin(lab, edge[edge > 0])
 
-    sk = morphology.skeletonize(mask)
+    sk_sub = morphology.skeletonize(m)
     if args.prune > 0:
-        sk = prune_spurs(sk, args.prune)
-
-    labels = measure.label(sk, connectivity=2)
-    per_label: dict[int, float] = {}
-    for ch in trace_chains(sk):
-        lab = int(labels[ch[0][0], ch[0][1]])
-        per_label[lab] = per_label.get(lab, 0.0) + chain_length(ch, args.step)
-    total_px = sum(per_label.values())
-    scale = args.px_per_mm
-
-    pieces = []
-    for region in measure.regionprops(labels):
-        r0, c0, _, _ = region.bbox
-        L = per_label.get(region.label, 0.0)
-        pieces.append({
-            "file": path.name,
-            "piece": region.label,
-            "x": c0, "y": r0,
-            "length_px": round(L, 2),
-            "length_mm": round(L / scale, 3) if scale else "",
-        })
-
-    summary = {
-        "file": path.name,
-        "threshold_0_255": round(thr * 255, 1),
-        "n_pieces": len(pieces),
-        "length_px": round(total_px, 2),
-        "length_mm": round(total_px / scale, 3) if scale else "",
-        "px_per_mm": scale or "",
-    }
-    return summary, pieces, gray, sk
+        sk_sub = prune_spurs(sk_sub, args.prune)
+    chains = [ch + (y, x) for ch in trace_chains(sk_sub)]
+    sk = np.zeros_like(gray, bool)
+    sk[y:y + h, x:x + w] = sk_sub
+    split = args.split if args.split is not None else x + w / 2
+    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h)}
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -196,11 +235,25 @@ def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
     return sk
 
 
-def save_overlay(gray: np.ndarray, sk: np.ndarray, out: Path) -> None:
-    base = np.clip(gray, 0, 1) * 0.6
+def save_overlay(res: dict, picked: list[dict], out: Path) -> None:
+    from skimage.draw import line as draw_line
+
+    gray = res["gray"]
+    base = np.clip(gray, 0, 1) * 0.55
     rgb = np.dstack([base, base, base])
-    thick = morphology.dilation(sk, morphology.disk(1)).astype(bool)
-    rgb[thick] = [1.0, 0.2, 0.2]
+    rgb[morphology.dilation(res["sk"], morphology.disk(1)).astype(bool)] = [0.9, 0.25, 0.2]
+    green = np.zeros(gray.shape, bool)
+    for p in picked:
+        pts = p["path"]
+        for (r0, c0), (r1, c1) in zip(pts[:-1], pts[1:]):
+            rr, cc = draw_line(int(r0), int(c0), int(r1), int(c1))
+            green[rr, cc] = True
+    rgb[morphology.dilation(green, morphology.disk(3)).astype(bool)] = [0.4, 1.0, 0.45]
+    x, y, w, h = res["roi"]
+    rgb[y:y + h, [x, min(x + w, gray.shape[1]) - 1]] = [1.0, 0.85, 0.3]
+    rgb[[y, min(y + h, gray.shape[0]) - 1], x:x + w] = [1.0, 0.85, 0.3]
+    sx = int(res["split"])
+    rgb[y:y + h:6, sx] = [1.0, 0.85, 0.3]
     out.parent.mkdir(parents=True, exist_ok=True)
     io.imsave(out, img_as_ubyte(rgb), check_contrast=False)
 
@@ -230,53 +283,80 @@ def main(argv=None) -> int:
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--px-per-mm", type=float, help="1 mm あたりのピクセル数（ブラウザ版の校正値をそのまま使える）")
     g.add_argument("--dpi", type=float, help="スキャナの解像度。px/mm = dpi / 25.4")
+    ap.add_argument("--mode", choices=["longest", "total"], default="longest",
+                    help="longest: 左右それぞれ最も長い根（既定） / total: 写っている根の総延長")
+    ap.add_argument("--roi", type=parse_roi, help="測定範囲 x,y,幅,高さ。水槽の内側（縁と側面のガラスを除く）を指定")
+    ap.add_argument("--split", type=float, help="左右を分ける x 座標(px)。既定は測定範囲の中央")
+    ap.add_argument("--min-mm", type=float, default=3.0, help="これより短いものは根とみなさない(mm)。スケール未指定時は --min-px")
+    ap.add_argument("--min-px", type=float, default=60, help="スケール未指定時の最短の長さ(px)")
+    ap.add_argument("--top-band", type=float, default=0.2,
+                    help="根元(最も上の端)が測定範囲の上からこの割合以内にあるものだけを根とみなす。0で無効")
     ap.add_argument("--threshold", default="otsu", help="二値化しきい値 0-255、または otsu（既定）")
+    ap.add_argument("--background", type=int, default=15,
+                    help="背景ムラ除去の半径(px)。根の太さの倍程度。映り込み対策。0で無効")
     ap.add_argument("--invert", action="store_true", help="明るい背景に暗い根の場合に指定")
-    ap.add_argument("--blur", type=float, default=1.0, help="ガウスぼかしの sigma（ノイズ・水の反射対策。0で無効）")
-    ap.add_argument("--min-size", type=int, default=100, help="これより小さい塊(px)はゴミとして除去")
+    ap.add_argument("--blur", type=float, default=1.0, help="ガウスぼかしの sigma。0で無効")
+    ap.add_argument("--min-size", type=int, default=80, help="これより小さい塊(px)はゴミとして除去")
     ap.add_argument("--close", type=int, default=0, help="途切れた根をつなぐクロージング半径(px)。0で無効")
-    ap.add_argument("--prune", type=int, default=0, help="この長さ(px)未満のヒゲ状の枝を除去。0で無効")
+    ap.add_argument("--prune", type=int, default=0, help="この長さ(px)未満のヒゲ状の枝を除去（total 用）。0で無効")
+    ap.add_argument("--keep-edge", action="store_true", help="測定範囲(--roi)の左右の端に触れる物も残す")
     ap.add_argument("--step", type=int, default=5, help="長さを測るときに線を結ぶ間隔(px)。既定5")
-    ap.add_argument("--roi", type=parse_roi, help="測定範囲 x,y,幅,高さ（定規やラベルを除外）")
-    ap.add_argument("--out", default="root_lengths.csv", help="結果 CSV（画像ごとの合計）")
-    ap.add_argument("--per-root", action="store_true", help="つながった根ごとの長さも *_pieces.csv に出力")
-    ap.add_argument("--overlay-dir", help="確認用画像（赤＝測った線）の保存先フォルダ")
+    ap.add_argument("--out", default="root_lengths.csv", help="結果 CSV")
+    ap.add_argument("--overlay-dir", help="確認用画像の保存先（緑＝採用した根、赤＝その他）")
     args = ap.parse_args(argv)
 
     if args.dpi:
         args.px_per_mm = args.dpi / 25.4
-    if not args.px_per_mm:
+    scale = args.px_per_mm
+    if not scale:
         print("注意: --px-per-mm も --dpi も指定がないため、長さは px のみ出力します", file=sys.stderr)
+    min_px = args.min_mm * scale if scale else args.min_px
+    mm = lambda px: round(px / scale, 2) if scale else ""
 
     files = collect(args.inputs)
     if not files:
         print("画像がありません", file=sys.stderr)
         return 1
 
-    summaries, all_pieces = [], []
+    rows = []
     for f in files:
-        s, pieces, gray, sk = analyze(f, args)
-        summaries.append(s)
-        all_pieces += pieces
-        mm = f"{s['length_mm']} mm" if s["length_mm"] != "" else ""
-        print(f"{f.name}: {s['length_px']} px {mm}  (しきい値 {s['threshold_0_255']}, {s['n_pieces']} 本)")
+        res = analyze(f, args)
+        thr255 = round(res["thr"] * 255, 1)
+        if args.mode == "total":
+            L = sum(chain_length(ch, args.step) for ch in res["chains"])
+            rows.append({"file": f.name, "length_px": round(L, 1), "length_mm": mm(L), "threshold": thr255})
+            print(f"{f.name}: 総延長 {round(L, 1)} px {mm(L)}")
+            picked = []
+        else:
+            rx, ry, rw, rh = res["roi"]
+            band = ry + rh * args.top_band if args.top_band > 0 else float("inf")
+            cands = [c for c in longest_paths(res["chains"], args.step)
+                     if c["length"] >= min_px and c["base"][0] <= band]
+            picked = []
+            for side, test in (("左", lambda c: c["base"][1] < res["split"]), ("右", lambda c: c["base"][1] >= res["split"])):
+                mine = [c for c in cands if test(c)]
+                best = max(mine, key=lambda c: c["length"], default=None)
+                row = {"file": f.name, "side": side, "length_px": "", "length_mm": "",
+                       "base_x": "", "base_y": "", "tip_x": "", "tip_y": "", "threshold": thr255, "note": ""}
+                if best:
+                    picked.append(best)
+                    row.update(length_px=round(best["length"], 1), length_mm=mm(best["length"]),
+                               base_x=int(best["base"][1]), base_y=int(best["base"][0]),
+                               tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
+                else:
+                    row["note"] = "検出なし"
+                rows.append(row)
+                txt = f"{row['length_px']} px {row['length_mm']}{' mm' if scale and best else ''}" if best else "検出なし"
+                print(f"{f.name} {side}: {txt}")
         if args.overlay_dir:
-            save_overlay(gray, sk, Path(args.overlay_dir) / f"{f.stem}_overlay.png")
+            save_overlay(res, picked, Path(args.overlay_dir) / f"{f.stem}_overlay.png")
 
     out = Path(args.out)
     with out.open("w", newline="", encoding="utf-8-sig") as fh:  # Excel で文字化けしないよう BOM 付き
-        w = csv.DictWriter(fh, fieldnames=list(summaries[0]))
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
-        w.writerows(summaries)
+        w.writerows(rows)
     print(f"→ {out}")
-
-    if args.per_root and all_pieces:
-        pout = out.with_name(out.stem + "_pieces.csv")
-        with pout.open("w", newline="", encoding="utf-8-sig") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(all_pieces[0]))
-            w.writeheader()
-            w.writerows(all_pieces)
-        print(f"→ {pout}")
     return 0
 
 
