@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>根の長さ測定</title>
-<meta name="claude:search" content="水中に垂らした植物の根の画像から、左右それぞれ最も長い根の長さを測るブラウザツール。測定範囲を囲んで解析すると、水滴や映り込みを除いて根元から先端までを緑線で示す。ImageJ のセグメントラインのようにクリックでなぞる手動トレースもでき、定規で mm に校正して結果を Excel に貼り付けられる。暗い作業画面に緑のアクセント。">
+<meta name="claude:search" content="水中に垂らした植物の根の写真を読み込むだけで、左右それぞれ最も長い根の長さを mm で自動表示するブラウザツール。緑のテープに描いた 10 cm の印で画像ごとにスケールを決め、水槽の内側を自動で見つけ、根元から先端までを緑線で示す。結果は一覧にまとまり Excel に貼り付けられる。暗い作業画面に緑のアクセント。">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -20,6 +20,8 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Noto Sans JP",system-ui,sans-serif;overflow-x:clip;font-variant-numeric:tabular-nums}
 h1{font-size:20px;margin:0;font-weight:700;line-height:1.1}
 h2{font-size:15px;margin:0 0 8px;font-weight:700}
+h3{font-size:13.5px;margin:16px 0 4px;font-weight:700}
+aside button[aria-pressed=true]{background:var(--leaf);color:#0b1a0d;border-color:var(--leaf)}
 header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px max(2vw,14px);border-bottom:1px solid var(--line)}
 header p{margin:0;color:var(--mute);font-size:13px}
 .app{display:grid;grid-template-columns:minmax(0,1fr) 360px;height:calc(100vh - 54px);min-height:560px}
@@ -61,22 +63,19 @@ tfoot td{font-weight:700;border-bottom:0}
 </style>
 </head>
 <body>
-<header><h1>根の長さ測定</h1><p>画像を読み込み → スケール校正 → 水槽の内側を範囲指定 → 左右それぞれ最も長い根を自動測定、または手でなぞる</p></header>
+<header><h1>根の長さ測定</h1><p>画像を読み込むだけで、左右それぞれ最も長い根の長さ（mm）を自動で出します</p></header>
 <div class="app">
   <div class="work">
     <div class="tools" role="toolbar" aria-label="操作モード">
-      <button data-mode="trace" aria-pressed="true" title="T">トレース</button>
-      <button data-mode="pan" aria-pressed="false" title="H">移動</button>
-      <button data-mode="calib" aria-pressed="false" title="C">スケール校正</button>
-      <button data-mode="roi" aria-pressed="false" title="R">測定範囲</button>
       <button id="fit" title="F">全体表示</button>
+      <span class="info" style="margin-left:0">ドラッグで移動・ホイールで拡大</span>
       <span class="info" id="zoom"></span>
     </div>
     <div class="stage" id="stage">
       <canvas id="cv"></canvas>
       <div class="empty" id="empty">
         <b>根の画像をここにドロップ</b>
-        <span>JPEG・PNG・TIFF 以外の形式は、ブラウザが対応していれば読み込めます</span>
+        <span>何枚でもまとめて読み込めます。読み込むと、左右の根の長さが自動で出ます</span>
         <div class="row" style="justify-content:center">
           <label class="go" style="display:inline-block"><input type="file" id="file2" accept="image/*" multiple hidden><span class="go" style="background:var(--leaf);color:#0b1a0d;padding:9px 14px;border-radius:6px;font-weight:700;cursor:pointer">画像を選ぶ</span></label>
           <button id="sample">サンプル画像で試す</button>
@@ -87,49 +86,48 @@ tfoot td{font-weight:700;border-bottom:0}
   </div>
   <aside>
     <section>
-      <h2>1. 画像</h2>
+      <h2>画像</h2>
       <div class="row"><input type="file" id="file" accept="image/*" multiple style="font-size:13px;max-width:100%"></div>
       <div class="row"><label for="imgsel">表示中</label><select id="imgsel" style="flex:1;width:auto"></select><button id="sample2">作例</button></div>
+      <p class="note" id="queue" aria-live="polite"></p>
     </section>
     <section>
-      <h2>2. スケール</h2>
-      <div class="big" id="scaleTxt">未設定</div>
-      <div class="row"><label for="pxmm">1 mm =</label><input type="number" id="pxmm" step="0.01" min="0"><label>px</label></div>
-      <div class="row"><label for="markmm">テープの黒い印</label><input type="number" id="markmm" value="100" min="1" step="1" style="width:5.5em"><label>mm</label><button id="markbtn" disabled>印から校正</button></div>
-      <div class="row"><label><input type="checkbox" id="markauto" checked> 画像を開くたびに印から自動で校正</label></div>
-      <p class="note">撮影距離が変わってもよいように、スケールは画像ごとに測ります（前の画像の値は使いません）。緑のテープの黒い「]」形の印を探し、上下の横線の間隔を水色で示します。見つからない画像は「スケール校正」で 10 cm の線の両端をクリックしてください。</p>
+      <h2>この画像の結果</h2>
+      <div class="big" id="autoLen"><small>画像を読み込むと、ここに左右の長さが出ます</small></div>
+      <p class="note" id="scaleTxt"></p>
+      <p class="note" id="autoInfo"></p>
+    </section>
+    <section>
+      <h2>結果一覧</h2>
+      <div class="scroll"><table id="tbl"><thead><tr><th>画像</th><th>名前</th><th>種類</th><th class="n">mm</th><th class="n">px</th><th></th></tr></thead><tbody></tbody></table></div>
+      <p class="note" id="noRows">まだ測定がありません</p>
+      <div class="row"><button id="copyTsv" class="go">Excel 用にコピー</button><button id="copyCsv">CSV をコピー</button><button id="clear">全削除</button></div>
+      <p class="note" id="msg" aria-live="polite"></p>
+    </section>
+    <section>
+      <details id="adv"><summary style="cursor:pointer;font-weight:700">うまく測れないとき（調整・手動）</summary>
+      <p class="note">緑線が根をなぞっていない、水色の線が 10 cm の印に重なっていない、黄色の枠が水槽の内側からずれている、といったときに使います。</p>
+      <h3>手動で直す</h3>
+      <div class="row"><button data-mode="roi" aria-pressed="false">測定範囲を囲み直す</button><button data-mode="calib" aria-pressed="false">10 cm の線を指定</button></div>
+      <div class="row"><button data-mode="trace" aria-pressed="false">根を手でなぞる</button><button data-mode="pan" aria-pressed="true">移動に戻す</button><button id="autoroi">範囲を自動に戻す</button></div>
       <div class="row" id="calibBox" hidden><label for="calmm">線の長さ</label><input type="number" id="calmm" value="100" step="0.1" min="0"><label>mm</label><button class="go" id="calset">設定</button></div>
-    </section>
-    <section>
-      <h2>3. 手動トレース</h2>
-      <p class="note">根に沿ってクリックで点を打つ。<kbd>ダブルクリック</kbd> か <kbd>Enter</kbd> で確定、<kbd>Backspace</kbd> で 1 点戻す、<kbd>Esc</kbd> で中止。ホイールで拡大、右ドラッグか <kbd>Space</kbd>+ドラッグで移動。</p>
-      <div class="big" id="curLen">0 <small>mm</small></div>
-    </section>
-    <section>
-      <h2>4. 自動測定</h2>
-      <p class="note">まず「測定範囲」で水槽の内側（上の縁と左右のガラスを除く）を四角く囲みます。範囲の中央の点線で左右に分け、それぞれ最も長い根を緑線で示します。</p>
+      <p class="note">なぞる：根元から先端へクリック、ダブルクリックか <kbd>Enter</kbd> で確定、<kbd>Backspace</kbd> で 1 点戻す、<kbd>Esc</kbd> で中止。</p>
+      <div class="big" id="curLen" style="font-size:20px">0 <small>mm</small></div>
+      <h3>スケール</h3>
+      <div class="row"><label for="pxmm">1 mm =</label><input type="number" id="pxmm" step="0.01" min="0"><label>px</label></div>
+      <div class="row"><label for="markmm">テープの黒い印</label><input type="number" id="markmm" value="100" min="1" step="1" style="width:5.5em"><label>mm</label><button id="markbtn">印を探し直す</button></div>
+      <h3>自動測定の設定</h3>
       <div class="row"><label for="amode">測るもの</label><select id="amode" style="flex:1;width:auto"><option value="longest">左右それぞれ最も長い根</option><option value="total">写っている根の総延長</option></select></div>
       <div class="row"><label for="thr" style="width:5.5em">しきい値</label><input type="range" id="thr" min="1" max="254" value="40"><span id="thrv" style="min-width:4.5em;text-align:right;white-space:nowrap">自動</span></div>
-      <div class="row"><button id="otsu">自動に戻す</button><label><input type="checkbox" id="inv"> 背景が明るい</label><label><input type="checkbox" id="blur" checked> ぼかし</label></div>
+      <p class="note">根が途切れて短く出るときは下げ、水滴や映り込みを拾うときは上げます。</p>
+      <div class="row"><button id="otsu">しきい値を自動に戻す</button><label><input type="checkbox" id="inv"> 背景が明るい</label><label><input type="checkbox" id="blur" checked> ぼかし</label></div>
       <div class="row"><label><input type="checkbox" id="bg" checked> 映り込みを除去</label><label for="bgr">半径</label><input type="number" id="bgr" value="15" min="2" max="80" style="width:5em"><label>px</label></div>
       <div class="row"><label for="minsz">ゴミ除去</label><input type="number" id="minsz" value="80" min="0"><label>px 未満の塊</label></div>
       <div class="row"><label for="minmm">最短の根</label><input type="number" id="minmm" value="3" min="0" step="0.5"><label>mm</label></div>
       <div class="row"><label for="band">根元が範囲の上から</label><input type="number" id="band" value="20" min="0" max="100" style="width:5em"><label>% 以内</label></div>
       <div class="row"><label for="step">折れ線の間隔</label><input type="number" id="step" value="5" min="1" max="30"><label>px</label></div>
-      <div class="row"><button class="go" id="run" disabled>解析</button><label><input type="checkbox" id="showov" checked> 抽出部分を表示</label></div>
-      <div id="autoRes" hidden>
-        <div class="big" id="autoLen"></div>
-        <p class="note" id="autoInfo"></p>
-        <button id="autoAdd">結果に追加</button>
-        <p class="note">同じ画像の自動測定の結果は、追加し直すと置き換わります。</p>
-      </div>
-    </section>
-    <section>
-      <h2>結果</h2>
-      <div class="scroll"><table id="tbl"><thead><tr><th>画像</th><th>名前</th><th>種類</th><th class="n">mm</th><th class="n">px</th><th></th></tr></thead><tbody></tbody></table></div>
-      <p class="note" id="noRows">まだ測定がありません</p>
-      <div class="row"><button id="copyTsv">Excel 用にコピー</button><button id="copyCsv">CSV をコピー</button><button id="clear">全削除</button></div>
-      <p class="note" id="msg" aria-live="polite"></p>
+      <div class="row"><button class="go" id="run" disabled>再計算</button><label><input type="checkbox" id="showov" checked> 抽出部分を表示</label></div>
+      </details>
     </section>
   </aside>
 </div>
@@ -139,7 +137,7 @@ const $=id=>document.getElementById(id);
 const cv=$('cv'),ctx=cv.getContext('2d'),stage=$('stage');
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store={get(k,d){try{const v=localStorage.getItem('rootlen:'+k);return v?JSON.parse(v):d}catch{return d}},set(k,v){try{localStorage.setItem('rootlen:'+k,JSON.stringify(v))}catch{}}};
-const S={imgs:new Map(),name:'',img:null,W:0,H:0,gray:null,v:{s:1,x:0,y:0},mode:'trace',pxmm:0,scales:new Map(),
+const S={imgs:new Map(),name:'',img:null,W:0,H:0,gray:null,v:{s:1,x:0,y:0},mode:'pan',pxmm:0,scales:new Map(),rois:new Map(),queue:[],busy:false,
   cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),sel:null,mouse:null,space:false,nextId:1};
 S.nextId=S.rows.reduce((m,r)=>Math.max(m,r.id+1),1);
 const save=()=>store.set('rows',S.rows);
@@ -152,14 +150,26 @@ const toScr=(x,y)=>[x*S.v.s+S.v.x,y*S.v.s+S.v.y];
 const say=t=>{$('msg').textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$('msg').textContent='',4000)};
 
 /* ---------- 画像読み込み ---------- */
-function addImage(name,img){S.imgs.set(name,img);const o=document.createElement('option');o.value=name;o.textContent=name;$('imgsel').append(o);if(!S.img)show(name)}
+function addImage(name,img){S.imgs.set(name,img);const o=document.createElement('option');o.value=name;o.textContent=name;$('imgsel').append(o);S.queue.push(name);drain()}
+/* 読み込んだ画像を順番に自動測定する */
+async function drain(){if(S.busy)return;S.busy=true;
+  while(S.queue.length){const n=S.queue.shift();$('queue').textContent=`測定中：${n}${S.queue.length?`（残り ${S.queue.length} 枚）`:''}`;await show(n)}
+  S.busy=false;$('queue').textContent=S.imgs.size>1?`${S.imgs.size} 枚を測定しました。結果一覧にまとめてあります`:''}
 function show(name){
   S.name=name;S.img=S.imgs.get(name);S.W=S.img.naturalWidth||S.img.width;S.H=S.img.naturalHeight||S.img.height;
-  S.gray=null;S.rgba=null;S.auto=null;S.ovc=null;S.mark=null;S.cur=[];S.calib=[];$('autoRes').hidden=true;
-  if(S.roi&&(S.roi[0]+S.roi[2]>S.W||S.roi[1]+S.roi[3]>S.H))S.roi=null;  /* 同じ大きさの画像なら測定範囲を引き継ぐ */
-  $('imgsel').value=name;$('empty').hidden=true;$('run').disabled=false;$('markbtn').disabled=false;fit();
-  const c=S.scales.get(name);S.pxmm=c?c.pxmm:0;S.mark=c?c.mark:null;showScale();renderRows();updCur();
-  if(!c&&$('markauto').checked)setTimeout(()=>markCalib(true),20);
+  S.gray=null;S.rgba=null;S.auto=null;S.ovc=null;S.cur=[];S.calib=[];
+  const c=S.scales.get(name);S.pxmm=c?c.pxmm:0;S.mark=c?c.mark:null;S.roi=S.rois.has(name)?S.rois.get(name).roi:null;
+  $('imgsel').value=name;$('empty').hidden=true;$('run').disabled=false;
+  $('autoLen').innerHTML='<small>測定中…</small>';$('autoInfo').textContent='';showScale();renderRows();updCur();fit();
+  return new Promise(res=>setTimeout(()=>{autoMeasure();res()},30));
+}
+/* 自動測定：10 cm の印でスケール → 水槽の内側を検出 → 左右の最長の根 → 結果一覧へ */
+function autoMeasure(){
+  try{
+    if(!S.scales.has(S.name))markCalib(true);
+    if(!S.rois.has(S.name)){const r=detectTank();S.roi=r;S.rois.set(S.name,{roi:r,src:r?'自動検出':'画像全体（水槽が見つからない）'})}
+    analyze();
+  }catch(err){say('測定に失敗しました: '+err.message)}
 }
 function loadFiles(files){
   for(const f of files){if(!f.type.startsWith('image/')&&!/\.(tiff?|bmp)$/i.test(f.name))continue;
@@ -173,20 +183,22 @@ stage.addEventListener('dragover',e=>{e.preventDefault();stage.classList.add('dr
 stage.addEventListener('dragleave',()=>stage.classList.remove('drag'));
 stage.addEventListener('drop',e=>{e.preventDefault();stage.classList.remove('drag');loadFiles(e.dataTransfer.files)});
 
-/* サンプル：黒い紙の上に左右 1 本ずつの根と定規（12 px/mm） */
+/* 作例：撮影条件をまねた合成画像（白いバー・水槽・左右の根・緑のテープの 10 cm の印。1 mm = 6 px） */
 const makeSample=()=>{
-  const c=document.createElement('canvas');c.width=1400;c.height=1000;const g=c.getContext('2d');
-  g.fillStyle='#141414';g.fillRect(0,0,1400,1000);
-  let seed=7;const r=()=>(seed=(seed*16807)%2147483647)/2147483647;
-  const root=(x,y,a,len,w,depth)=>{g.lineCap='round';g.strokeStyle=`rgb(${230-depth*12},${222-depth*12},${200-depth*12})`;
-    let px=x,py=y;for(let i=0;i<len;i+=6){a+=(r()-.5)*.18;const nx=px+Math.cos(a)*6,ny=py+Math.sin(a)*6;g.lineWidth=Math.max(2.4,w*(1-i/len*.6));g.beginPath();g.moveTo(px,py);g.lineTo(nx,ny);g.stroke();
-      if(depth<2&&r()<.035)root(nx,ny,a+(r()<.5?-1:1)*(.7+r()*.6),len*(.18+r()*.2),w*.5,depth+1);px=nx;py=ny}};
-  root(400,90,1.5,720,6,0);root(1000,100,1.62,520,5.5,0);
-  g.fillStyle='#e8e4d8';g.fillRect(150,900,1100,60);g.fillStyle='#222';g.font='16px sans-serif';
-  for(let m=0;m<=85;m++){const x=180+m*12;g.fillRect(x,900,1.5,m%10?(m%5?12:20):30);if(m%10===0)g.fillText(m/10+'',x-4,952)}
-  const im=new Image();im.onload=()=>{addImage(uniq('サンプル（作例）.png'),im);say('作例の定規は 1 mm = 12 px です')};im.src=c.toDataURL();
+  const c=document.createElement('canvas');c.width=1500;c.height=1900;const g=c.getContext('2d');
+  g.fillStyle='#ecebe6';g.fillRect(0,0,1500,1900);g.fillStyle='#2b2b2d';g.fillRect(0,110,1500,1520);
+  g.fillStyle='#dcdde0';g.fillRect(0,560,1500,80);
+  g.fillStyle='#e2e4e6';g.fillRect(40,1640,1080,260);
+  for(const x of[60,1080]){g.fillStyle='#c9ccd0';g.fillRect(x-6,640,12,1000)}
+  let seed=11;const r=()=>(seed=(seed*16807)%2147483647)/2147483647;
+  const root=(x,y,a,len,w)=>{g.lineCap='round';g.strokeStyle='rgb(222,214,190)';let px=x,py=y;
+    for(let i=0;i<len;i+=5){a+=(r()-.5)*.16;a+=(Math.PI/2-a)*.04;const nx=px+Math.cos(a)*5,ny=py+Math.sin(a)*5;g.lineWidth=w;g.beginPath();g.moveTo(px,py);g.lineTo(nx,ny);g.stroke();px=nx;py=ny}};
+  root(330,650,1.2,430,5);root(780,650,1.75,330,5);
+  for(let k=0;k<60;k++){g.fillStyle='rgba(230,235,240,.55)';g.beginPath();g.arc(150+r()*880,700+r()*900,2+r()*3,0,7);g.fill()}
+  g.fillStyle='#62c98a';g.fillRect(1180,620,220,1050);g.strokeStyle='#1d1d1d';g.lineWidth=5;g.beginPath();g.moveTo(1250,760);g.lineTo(1340,760);g.lineTo(1340,1360);g.lineTo(1255,1360);g.stroke();
+  const im=new Image();im.onload=()=>{addImage(uniq('作例（合成画像）.png'),im)};im.src=c.toDataURL();
 };
-$('sample').onclick=makeSample;$('sample2').onclick=makeSample;
+$('sample2').onclick=makeSample;
 
 /* ---------- 表示 ---------- */
 let dpr=1;
@@ -242,7 +254,7 @@ cv.addEventListener('pointermove',e=>{
 });
 cv.addEventListener('pointerup',e=>{
   const d=drag;drag=null;if(!d||d.pan||!S.img)return;
-  if(d.roi){if(!d.moved)S.roi=null;S.auto=null;S.ovc=null;$('autoRes').hidden=true;draw();return}
+  if(d.roi){if(d.moved&&S.roi){S.rois.set(S.name,{roi:S.roi,src:'手動で指定'});setMode('pan');run()}return}
   if(d.moved)return;
   const p=toImg(e.offsetX,e.offsetY);
   if(S.mode==='trace'){const last=S.cur[S.cur.length-1];
@@ -290,10 +302,10 @@ function setScale(v,src,refPx,refMm){S.pxmm=v>0?v:0;
   for(const r of S.rows)if(r.img===S.name){r.pxmm=S.pxmm;r.src=src||''}
   showScale();save();renderRows();updCur();showAuto()}
 function showScale(){const c=S.scales.get(S.name);$('pxmm').value=S.pxmm?+S.pxmm.toFixed(3):'';
-  $('scaleTxt').innerHTML=S.pxmm?`1 mm = ${fmt(S.pxmm,2)} <small>px</small><br><small>1 px = ${fmt(1/S.pxmm,4)} mm${c&&c.refPx?`・${c.refMm} mm の線 = ${fmt(c.refPx,1)} px`:''}（${esc(c?c.src:'')}）</small>`
-    :'<span class="warn">この画像は未校正</span> <small>長さは px のみ</small>'}
-$('pxmm').onchange=e=>setScale(+e.target.value,'数値入力');
-$('calset').onclick=()=>{const m=+$('calmm').value;if(S.calib.length===2&&m>0){const L=plen(S.calib);S.mark=null;setScale(L/m,'手動で線を指定',L,m);S.calib=[];$('calibBox').hidden=true;hud('');setMode('trace');say('この画像のスケールを設定しました')}};
+  $('scaleTxt').innerHTML=!S.img?'':S.pxmm?`スケール：${c&&c.refPx?`${c.refMm} mm の印 = ${fmt(c.refPx,1)} px → `:''}1 mm = ${fmt(S.pxmm,2)} px（1 px = ${fmt(1/S.pxmm,4)} mm）・${esc(c?c.src:'')}`
+    :'<span class="warn">スケール未設定：この画像では 10 cm の印が見つかりません。長さは px で表示しています。「調整・手動」の「10 cm の線を指定」で直せます。</span>'}
+$('pxmm').onchange=e=>{setScale(+e.target.value,'数値入力');run()};
+$('calset').onclick=()=>{const m=+$('calmm').value;if(S.calib.length===2&&m>0){const L=plen(S.calib);S.mark=null;setScale(L/m,'手動で線を指定',L,m);S.calib=[];$('calibBox').hidden=true;hud('');setMode('pan');say('この画像のスケールを設定しました');run()}};
 $('calmm').addEventListener('keydown',e=>{if(e.key==='Enter')$('calset').click()});
 
 /* 緑のテープの黒い「]」形の印を探す。細く途切れた線を縦につなぎ、上下の横線の中心の間隔を測る */
@@ -325,11 +337,33 @@ function findMark(){
 }
 function markCalib(quiet){if(!S.img)return;const mmv=+$('markmm').value;if(!(mmv>0))return;
   let mk=null;try{mk=findMark()}catch(e){}
-  if(!mk){S.mark=null;draw();say('この画像ではテープの印が見つかりませんでした。「スケール校正」で 10 cm の線の両端をクリックしてください');return}
-  S.mark=mk;setScale(mk.L/mmv,'テープの印を自動検出',mk.L,mmv);draw();say(`テープの印 ${fmt(mk.L,1)} px = ${mmv} mm で校正しました`)}
-$('markbtn').onclick=()=>markCalib(false);
-try{$('markauto').checked=store.get('markauto',true);$('markmm').value=store.get('markmm',100)}catch{}
-$('markauto').onchange=e=>store.set('markauto',e.target.checked);$('markmm').onchange=e=>{store.set('markmm',+e.target.value);S.mark&&markCalib(false)};
+  if(!mk){S.mark=null;showScale();draw();return}
+  S.mark=mk;setScale(mk.L/mmv,'テープの印を自動検出',mk.L,mmv);draw()}
+$('markbtn').onclick=()=>{S.scales.delete(S.name);S.pxmm=0;markCalib(false);run()};
+try{$('markmm').value=store.get('markmm',100)}catch{}
+$('markmm').onchange=e=>{store.set('markmm',+e.target.value);if(S.mark){markCalib(false);run()}};
+$('autoroi').onclick=()=>{if(!S.img)return;S.rois.delete(S.name);const r=detectTank();S.roi=r;S.rois.set(S.name,{roi:r,src:r?'自動検出':'画像全体（水槽が見つからない）'});run()};
+
+/* 水槽の内側（測定範囲）を自動で探す。
+   上：黒い画用紙と水槽の間の白いバーの下端／下：バーより下で最初に明るくなる行（底・机）／左右：細く明るい縦線（ガラスの縁）の内側 */
+function detectTank(){
+  const{W,H}=S,d=rgbaOf(),lum=i=>.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];
+  const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=0;x<W;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
+  const rm=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let k=-4;k<=4;k++){const j=y+k;if(j>=0&&j<H){t+=rm0[j];c++}}rm[y]=t/c}
+  const runs=[];for(let y=0;y<H;){if(rm[y]>178.5){const y0=y;while(y<H&&rm[y]>178.5)y++;runs.push([y0,y])}else y++}
+  const bars=runs.filter(([a,b])=>a>.02*H&&b<.98*H&&b-a>=10);if(!bars.length)return null;
+  const top=bars[0][1]+Math.round(.015*H);let k=top;while(k<H&&rm[k]<=153)k++;const bottom=k-Math.round(.01*H);
+  if(bottom-top<.1*H)return null;
+  const b0=top+((bottom-top)/10|0),bh=(bottom-((bottom-top)/10|0))-b0,band=new Uint8Array(W*bh);
+  for(let y=0;y<bh;y++)for(let x=0;x<W;x++)band[y*W+x]=lum((b0+y)*W+x);
+  const e=new Uint8Array(band.length),o=new Uint8Array(band.length);pass(band,e,W,bh,1,W,20,true);pass(e,o,W,bh,1,W,20,false);
+  const ct=new Float64Array(W);for(let y=0;y<bh;y++)for(let x=0;x<W;x++){const i=y*W+x;ct[x]+=band[i]-o[i]}
+  for(let x=0;x<W;x++)ct[x]/=bh;
+  const med=[...ct].sort((a,b)=>a-b)[W>>1],thr=Math.max(.08*255,5*med);
+  let lw=-1,rw=-1;for(let x=0;x<W/3;x++)if(ct[x]>thr)lw=x;for(let x=W-1;x>W/2;x--)if(ct[x]>thr)rw=x;
+  const mg=Math.round(.02*W),left=lw>=0?lw+mg:0,right=rw>=0?rw-mg:W;
+  if(right-left<.2*W)return null;return[left,top,right-left,bottom-top];
+}
 
 /* ---------- 自動測定 ---------- */
 S.thrAuto=true;
@@ -374,7 +408,7 @@ function otsuOf(a){const hist=new Float64Array(256);for(const v of a)hist[v]++;
   return t}
 $('otsu').onclick=()=>{S.thrAuto=true;$('thrv').textContent='自動';S.img&&run()};
 $('run').onclick=()=>run();
-function run(){if(!S.img)return;$('run').disabled=true;$('run').textContent='計算中…';setTimeout(()=>{try{analyze()}catch(err){say('解析に失敗しました: '+err.message)}$('run').disabled=false;$('run').textContent='解析'},30)}
+function run(){if(!S.img)return;$('run').disabled=true;$('run').textContent='計算中…';setTimeout(()=>{try{analyze()}catch(err){say('解析に失敗しました: '+err.message)}$('run').disabled=false;$('run').textContent='再計算'},30)}
 function analyze(){
   const P=prep(),{sub,x0,y0,w:W,h:H}=P,minsz=+$('minsz').value||0,step=Math.max(1,+$('step').value||5),mode=$('amode').value;
   const thr=S.thrAuto?otsuOf(sub):+$('thr').value;
@@ -403,7 +437,7 @@ function analyze(){
   S.auto={mode,total,picked,thr,chains:chains.map(samp),split,box:[x0,y0,W,H],roi:!!S.roi};
   const oc=document.createElement('canvas');oc.width=W;oc.height=H;const og=oc.getContext('2d'),id=og.createImageData(W,H);
   for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;id.data[j]=95;id.data[j+1]=208;id.data[j+2]=104;id.data[j+3]=80}
-  og.putImageData(id,0,0);S.ovc=oc;S.ovo=[x0,y0,W,H];showAuto();draw();
+  og.putImageData(id,0,0);S.ovc=oc;S.ovo=[x0,y0,W,H];commitRows();showAuto();draw();
 }
 /* 塊ごとに「根元（最も上の点）から最も遠い先端まで」の経路＝最も長い根を求める。側根やヒゲは無視される */
 function longest(chains,lens){
@@ -425,15 +459,17 @@ function longest(chains,lens){
     out.push({len:B.d.get(B.far),path,base:[top%bw+x0,(top/bw|0)+y0]})}
   return out;
 }
-function showAuto(){const a=S.auto;if(!a)return;$('autoRes').hidden=false;
+function showAuto(){const a=S.auto;if(!a)return;
   const v=px=>px==null?'<span class="warn" style="font-size:18px">検出なし</span>':S.pxmm>0?fmt(mm(px))+' <small>mm</small>':fmt(px,0)+' <small>px</small>';
   $('autoLen').innerHTML=a.mode==='total'?'総延長 '+v(a.total):a.picked.map(p=>`<small>${p.side}</small> ${v(p.len)}`).join('<br>');
-  $('autoInfo').textContent=`しきい値 ${a.thr}${a.roi?'・範囲指定あり':'・画像全体（範囲の指定をおすすめします）'}。${a.mode==='total'?'赤線が測った中心線です。':'緑線が採用した根、赤線はそれ以外に抽出されたものです。'}`}
-$('autoAdd').onclick=()=>{const a=S.auto;if(!a)return;
-  S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'));
-  if(a.mode==='total')S.rows.push({id:S.nextId++,img:S.name,name:'総延長',kind:'自動',pxmm:S.pxmm,src:(S.scales.get(S.name)||{}).src||'',px:a.total,pts:null});
-  else for(const p of a.picked)S.rows.push({id:S.nextId++,img:S.name,name:p.len==null?p.side+'（検出なし）':p.side,kind:'自動',pxmm:S.pxmm,src:(S.scales.get(S.name)||{}).src||'',px:p.len,pts:p.pts});
-  save();renderRows();draw();say('結果に追加しました')};
+  const rs=S.rois.get(S.name);
+  $('autoInfo').textContent=`測定範囲：${rs?rs.src:'画像全体'}（黄色の枠）・しきい値 ${a.thr}。${a.mode==='total'?'赤線が測った中心線です。':'緑線が採用した根、赤線はそれ以外に抽出されたもの（水滴など）です。'}`}
+/* 測定結果を結果一覧へ（同じ画像の自動測定の行は置き換え） */
+function commitRows(){const a=S.auto;if(!a)return;
+  S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'));const src=(S.scales.get(S.name)||{}).src||'';
+  if(a.mode==='total')S.rows.push({id:S.nextId++,img:S.name,name:'総延長',kind:'自動',pxmm:S.pxmm,src,px:a.total,pts:null});
+  else for(const p of a.picked)S.rows.push({id:S.nextId++,img:S.name,name:p.len==null?p.side+'（検出なし）':p.side,kind:'自動',pxmm:S.pxmm,src,px:p.len,pts:p.pts});
+  save();renderRows()}
 
 /* Zhang–Suen 細線化（前景の画素だけを毎回たどる） */
 function thin(b,W,H){
@@ -487,7 +523,7 @@ $('copyCsv').onclick=()=>copy(table(','),'CSV をコピーしました');
 $('clear').onclick=e=>{const b=e.target;if(b.dataset.arm){S.rows=[];save();renderRows();draw();b.textContent='全削除';delete b.dataset.arm;return}
   b.dataset.arm=1;b.textContent='もう一度押すと削除';setTimeout(()=>{b.textContent='全削除';delete b.dataset.arm},3000)};
 
-showScale();renderRows();updCur();
+showScale();renderRows();updCur();setMode('pan');
 }
 </script>
 </body>

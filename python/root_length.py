@@ -221,6 +221,48 @@ def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
     return {"px_per_mm": L / mark_mm, "length_px": L, "top": (y1, x1), "bottom": (y2, x2)}
 
 
+def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
+    """水槽の内側（測定範囲）を自動で探す。
+
+    上: 黒い画用紙と水槽の間にある白いバー（明るい横帯）の下端
+    下: バーより下で最初に明るくなる行（水槽の底・机）
+    左右: 細く明るい縦線（ガラスの縁）が強く出る列の内側
+    """
+    from scipy import ndimage as ndi
+
+    H, W = gray.shape
+    rm = ndi.uniform_filter1d(gray.mean(1), 9)
+    bright = rm > 0.7
+    runs, y = [], 0
+    while y < H:  # 明るい行のまとまり
+        if bright[y]:
+            y0 = y
+            while y < H and bright[y]:
+                y += 1
+            runs.append((y0, y))
+        y += 1
+    bars = [r for r in runs if r[0] > 0.02 * H and r[1] < 0.98 * H and r[1] - r[0] >= 10]
+    if not bars:
+        return None
+    top = bars[0][1] + int(0.015 * H)
+    below = np.where(rm[top:] > 0.6)[0]
+    bottom = top + (int(below[0]) if len(below) else H - top) - int(0.01 * H)
+    if bottom - top < 0.1 * H:
+        return None
+    band = gray[top + (bottom - top) // 10: bottom - (bottom - top) // 10]
+    ct = (band - ndi.grey_opening(band, size=(1, 41))).mean(0)  # 細い縦線の強さ
+    thr = max(0.08, 5 * float(np.median(ct)))
+    strong = np.where(ct > thr)[0]
+    lw = strong[strong < W / 3]
+    rw = strong[strong > W / 2]
+    margin = int(0.02 * W)
+    left = int(lw.max()) + margin if len(lw) else 0
+    right = int(rw.min()) - margin if len(rw) else W
+    if right - left < 0.2 * W:
+        return None
+    return left, top, right - left, bottom - top
+
+
 def analyze(path: Path, args) -> dict:
     rgb = load_image(path)
     gray = to_gray(rgb)
@@ -229,7 +271,12 @@ def analyze(path: Path, args) -> dict:
     if args.blur > 0:
         work = filters.gaussian(work, sigma=args.blur)
 
-    x, y, w, h = args.roi if args.roi else (0, 0, W, H)
+    roi = args.roi
+    if roi == "auto":
+        roi = detect_tank(gray)
+        if roi is None:
+            print(f"{path.name}: 水槽の位置が分からないため、画像全体を測ります", file=sys.stderr)
+    x, y, w, h = roi if roi else (0, 0, W, H)
     x, y = max(0, x), max(0, y)
     w, h = min(w, W - x), min(h, H - y)
     sub = work[y:y + h, x:x + w]
@@ -243,7 +290,7 @@ def analyze(path: Path, args) -> dict:
     m = remove_small(sub > thr, args.min_size)
     if args.close > 0:
         m = morphology.closing(m, morphology.disk(args.close)).astype(bool)
-    if args.roi and not args.keep_edge:  # 範囲の左右の端に触れる物（水槽の側面など）を除外
+    if roi and not args.keep_edge:  # 範囲の左右の端に触れる物（水槽の側面など）を除外
         lab = measure.label(m, connectivity=2)
         edge = np.unique(np.r_[lab[:, 0], lab[:, -1]])
         m &= ~np.isin(lab, edge[edge > 0])
@@ -329,7 +376,9 @@ def collect(paths: list[str]) -> list[Path]:
     return files
 
 
-def parse_roi(s: str) -> tuple[int, int, int, int]:
+def parse_roi(s: str):
+    if s in ("auto", "full"):
+        return None if s == "full" else "auto"
     v = [int(x) for x in s.split(",")]
     if len(v) != 4:
         raise argparse.ArgumentTypeError("--roi は x,y,幅,高さ の4つの整数で指定")
@@ -347,7 +396,8 @@ def main(argv=None) -> int:
                          "撮影距離が変わっても毎回測り直すので、前の画像の値は使わない。0 で無効にし --px-per-mm を使う")
     ap.add_argument("--mode", choices=["longest", "total"], default="longest",
                     help="longest: 左右それぞれ最も長い根（既定） / total: 写っている根の総延長")
-    ap.add_argument("--roi", type=parse_roi, help="測定範囲 x,y,幅,高さ。水槽の内側（縁と側面のガラスを除く）を指定")
+    ap.add_argument("--roi", type=parse_roi, default="auto",
+                    help="測定範囲。auto（既定）: 水槽の内側を自動で探す / x,y,幅,高さ で指定 / full: 画像全体")
     ap.add_argument("--split", type=float, help="左右を分ける x 座標(px)。既定は測定範囲の中央")
     ap.add_argument("--min-mm", type=float, default=3.0, help="これより短いものは根とみなさない(mm)。スケール未指定時は --min-px")
     ap.add_argument("--min-px", type=float, default=60, help="スケール未指定時の最短の長さ(px)")
