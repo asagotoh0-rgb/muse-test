@@ -88,6 +88,8 @@ class App:
         self.saving = False
         self.fixed_roi = None               # 「全画像に使う」で決めた測定範囲
         self.roi_vars = [tk.StringVar() for _ in range(4)]
+        self.base_mem = {}                  # 記憶した根元 {"左": [fx, fy], ...} (測定範囲に対する割合)
+        self.mem_label = tk.StringVar()
 
         self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
         self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
@@ -108,6 +110,7 @@ class App:
         self.res_note = tk.StringVar(value="")
 
         self._build()
+        self.show_mem()
         if LAST_SETTINGS.exists():
             try:
                 self.apply_settings(json.loads(LAST_SETTINGS.read_text(encoding="utf-8")))
@@ -191,7 +194,7 @@ class App:
         c.bind("<Configure>", lambda e: self._debounce("redraw", 80, self.show_image))
         ttk.Label(mid, textvariable=self.pixel_info, foreground="#333").grid(row=3, column=0, columnspan=2, sticky="w")
         ttk.Label(mid, text="緑 = 測った根  橙 = 他の候補  赤点線 = 除外した線  黄 = 測定範囲 (点線で左右を分ける)  "
-                            "水色 = 10 cm の印\n"
+                            "水色 = 10 cm の印  白い点線の円 = 記憶した根元\n"
                             "線をクリック: 緑なら除外 / 橙なら採用    黄色の枠: 辺をドラッグで伸縮、内側をドラッグで移動、"
                             "外側をドラッグで新しく囲む",
                   foreground="#555").grid(row=4, column=0, columnspan=2, sticky="w")
@@ -223,7 +226,13 @@ class App:
         self.btn_auto_roi = ttk.Button(bf, text="自動に戻す", command=self.reset_roi, state="disabled")
         self.btn_auto_roi.pack(side="left")
         self.btn_undo_pick = ttk.Button(rf, text="根の選び直しを取り消す", command=self.reset_choice, state="disabled")
-        self.btn_undo_pick.grid(row=6, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 4))
+        self.btn_undo_pick.grid(row=6, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 2))
+        mf = ttk.Frame(rf)
+        mf.grid(row=7, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 0))
+        ttk.Button(mf, text="根元の位置を記憶", command=self.remember_bases).pack(side="left")
+        ttk.Button(mf, text="記憶を消す", command=self.forget_bases).pack(side="left", padx=2)
+        ttk.Label(rf, textvariable=self.mem_label, foreground="#555", wraplength=360).grid(
+            row=8, column=0, columnspan=2, sticky="w", padx=4, pady=(0, 4))
 
         pf = ttk.LabelFrame(right, text="設定ファイル (計測条件の保存/読込)")
         ttk.Button(pf, text="設定を保存…", command=self.save_preset).grid(row=0, column=0, sticky="ew", padx=2)
@@ -319,7 +328,7 @@ class App:
         return {"tool": APP_NAME, "version": 1, **s,
                 "output_dir": self.out_dir.get().strip(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir}
+                "last_dir": self.last_dir, "base_memory": self.base_mem}
 
     def apply_settings(self, s):
         for k, var in self.vars.items():
@@ -331,13 +340,16 @@ class App:
         self.out_csv.set(s.get("output_csv", True))
         self.out_overlay.set(s.get("output_overlay", True))
         self.copy_header.set(s.get("copy_header", True))
+        self.base_mem = {k: list(v) for k, v in (s.get("base_memory") or {}).items() if k in ("左", "右")}
+        if hasattr(self, "mem_label"):
+            self.show_mem()
         if s.get("last_dir") and Path(s["last_dir"]).is_dir():
             self.last_dir = s["last_dir"]
 
     def reset_conditions(self):
         keep = {"output_dir": self.out_dir.get(), "output_csv": self.out_csv.get(),
                 "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
-                "last_dir": self.last_dir}
+                "last_dir": self.last_dir, "base_memory": self.base_mem}
         self.apply_settings({**DEFAULTS, **keep, "threshold": "otsu"})
 
     def save_last(self):
@@ -610,6 +622,9 @@ class App:
             notes.append("水槽が見つからないので画像全体を測りました。画像上を左ドラッグで範囲を指定してください。")
         if it["force"] or it["excl"]:
             notes.append("線をクリックして選び直した結果です。")
+        for r in d["rows"]:
+            if r["length_px"] == "" and "記憶" in (r.get("note") or ""):
+                notes.append(f"{r['side']}: 記憶した根元の近くに根がありません。")
         if any(r["length_px"] == "" for r in d["rows"]):
             notes.append("根が見つからない側があります (育成不良なら問題ありません)。")
         self.res_note.set("\n".join(notes))
@@ -730,6 +745,13 @@ class App:
                 main = id(ln) in cand_ids
                 c.create_line(*self._path_coords(ln["path"]), fill=CAND_COLOR if main else "#b07040",
                               width=2 if main else 1, tags="ov")
+        if self.base_mem and "sel" in d:
+            R = d["sel"]["radius"] * w * self.scale
+            for side, (fx, fy) in self.base_mem.items():
+                mx, my = self._c(x + fx * w, y + fy * h)
+                c.create_oval(mx - R, my - R, mx + R, my + R, outline="#ffffff", dash=(3, 3), tags="ov")
+                c.create_text(mx, my - R - 2, text=f"{side}の根元", fill="#ffffff", anchor="s",
+                              font=("", 9), tags="ov")
         rows = {row.get("side"): row for row in d["rows"]}
         for p in d["picked"]:
             if len(p["path"]) > 1:
@@ -1023,35 +1045,69 @@ class App:
             self.draw_overlay()
 
     def apply_choice(self, it):
-        """自動の選び方に、クリックで指定した採用・除外を反映して左右の根を決め直す。"""
+        """自動の選び方 (記憶した根元があればその近くから) に、クリックでの採用・除外を反映して左右の根を決める。"""
         d = it["data"]
-        if not d or not d["rows"] or "side" not in d["rows"][0]:
+        if not d or not d["rows"] or "side" not in d["rows"][0] or "sel" not in d:
             return
         lines = d.get("lines", d["cands"])
-        scale, split = d["scale"], d["split"]
+        scale = d["scale"]
         picked = []
         for row in d["rows"]:
             side = row["side"]
-            on_side = (lambda c: c["base"][1] < split) if side == "左" else (lambda c: c["base"][1] >= split)
-            best, manual = None, False
+            best, note = None, ""
             if side in it["force"]:
                 best = next((c for c in lines if line_key(c) == it["force"][side]), None)
-                manual = best is not None
+                note = "クリックで選択" if best is not None else ""
             if best is None:
-                best = max((c for c in d["cands"] if on_side(c) and line_key(c) not in it["excl"]),
-                           key=lambda c: c["length"], default=None)
-            row.update(length_px="", length_mm="", base_x="", base_y="", tip_x="", tip_y="", note="検出なし")
+                best, note = rl.pick_root(lines, side, d["split"], d["roi"], d["sel"],
+                                          self.base_mem.get(side), it["excl"])
+                if best is None and it["excl"]:
+                    note += " (除外後)"
+            row.update(length_px="", length_mm="", base_x="", base_y="", tip_x="", tip_y="", note=note)
             if best is not None:
                 best["side"] = side
                 picked.append(best)
                 L = float(best["length"])
                 row.update(length_px=round(L, 1), length_mm=round(L / scale, 2) if scale else "",
                            base_x=int(best["base"][1]), base_y=int(best["base"][0]),
-                           tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]),
-                           note="クリックで選択" if manual else "")
-            elif any(line_key(c) in it["excl"] for c in d["cands"] if on_side(c)):
-                row["note"] = "検出なし (除外後)"
+                           tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
         d["picked"] = picked
+
+    # ---------- 根元の位置を記憶する ----------
+    def remember_bases(self):
+        it = self.items.get(self.cur) if self.cur else None
+        d = it["data"] if it else None
+        if not d or not d["picked"]:
+            messagebox.showinfo(APP_NAME, "この画像には測った根 (緑の線) がありません。\n"
+                                          "先に線をクリックして正しい根を選んでから記憶してください。")
+            return
+        rx, ry, rw, rh = d["roi"]
+        for pk in d["picked"]:
+            self.base_mem[pk["side"]] = [round(float(pk["base"][1] - rx) / rw, 4),
+                                         round(float(pk["base"][0] - ry) / rh, 4)]
+        self.after_memory_change()
+        self.status.set("根元の位置を記憶しました。全画像で、記憶した根元の近くから始まる根だけを測ります")
+
+    def forget_bases(self):
+        self.base_mem = {}
+        self.after_memory_change()
+        self.status.set("根元の記憶を消しました")
+
+    def after_memory_change(self):
+        self.save_last()
+        for p, it in self.items.items():
+            self.apply_choice(it)
+            self.update_row(p)
+        self.show_mem()
+        self.show_result()
+        self.draw_overlay()
+
+    def show_mem(self):
+        if not self.base_mem:
+            self.mem_label.set("根元の記憶: なし (左右それぞれ範囲の上の方から自動で探す)")
+        else:
+            parts = [f"{k} (横 {v[0] * 100:.0f}%, 縦 {v[1] * 100:.0f}%)" for k, v in sorted(self.base_mem.items())]
+            self.mem_label.set("根元の記憶: " + "  ".join(parts))
 
     # ---------- 取り出し ----------
     HEADER = ["画像", "左_mm", "右_mm", "左_px", "右_px", "10cm印_px", "px_per_mm", "mm_per_px",
@@ -1067,7 +1123,10 @@ class App:
             sides = {row.get("side"): row for row in d["rows"]}
             L, R = sides.get("左", {}), sides.get("右", {})
             first = d["rows"][0]
-            notes = [f"{k}: 検出なし" for k, row in (("左", L), ("右", R)) if row.get("length_px", "") == ""]
+            notes = [f"{k}: {row.get('note') or '検出なし'}" for k, row in (("左", L), ("右", R))
+                     if row.get("length_px", "") == ""]
+            if self.base_mem:
+                notes.append("根元の記憶を使用")
             notes += [f"{k}: クリックで選択" for k, row in (("左", L), ("右", R)) if row.get("note") == "クリックで選択"]
             if it["excl"]:
                 notes.append(f"除外した線 {len(it['excl'])} 本")
@@ -1159,9 +1218,7 @@ class App:
         self.root.destroy()
 
 
-def line_key(c):
-    """線を見分ける印 (根元と先端の座標)。再計測しても同じ線なら同じになる。"""
-    return (int(c["base"][0]), int(c["base"][1]), int(c["tip"][0]), int(c["tip"][1]))
+line_key = rl.line_key
 
 
 def render_check(path: Path, d: dict) -> Image.Image:
