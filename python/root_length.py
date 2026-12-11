@@ -171,6 +171,17 @@ def longest_paths(chains: list[np.ndarray], step: int) -> list[dict]:
 
 
 def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
+    """10 cm の印を探す。まず「はっきり黒い線」として探し、それで短すぎる（線が薄い灰色に写った）
+    ときは「テープの地より暗い線」として探した結果を使う。"""
+    a = _find_mark(rgb, mark_mm, relative=False)
+    b = _find_mark(rgb, mark_mm, relative=True)
+    if a and b:
+        return a if abs(a["length_px"] - b["length_px"]) <= 0.1 * b["length_px"] else max(
+            (a, b), key=lambda m: m["length_px"])
+    return a or b
+
+
+def _find_mark(rgb: np.ndarray, mark_mm: float, relative: bool) -> dict | None:
     """緑のテープに描いた黒い「]」形の印を探し、上下の横線の間隔からスケールを求める。
 
     印は細くかすれ、テープの横縞で途切れるので、縦方向に穴埋めしてから
@@ -191,7 +202,9 @@ def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
         r0, c0, r1, c1 = r.bbox
         tape = ndi.binary_fill_holes(morphology.closing(lab[r0:r1, c0:c1] == r.label, morphology.disk(15)))
         tape = morphology.erosion(tape, morphology.disk(5))
-        dark = tape & (val[r0:r1, c0:c1] < 0.3)
+        # 線の暗さはテープの地に対して決める（明るく写った写真では線が薄い灰色になる）
+        tv = float(np.median(val[r0:r1, c0:c1][lab[r0:r1, c0:c1] == r.label]))
+        dark = tape & (val[r0:r1, c0:c1] < (max(0.3, 0.6 * tv) if relative else 0.3))
         joined = morphology.closing(dark, np.ones((41, 3), bool))  # 縦の途切れをつなぐ
         for c in measure.regionprops(measure.label(joined, connectivity=2)):
             hgt = c.bbox[2] - c.bbox[0]
@@ -241,14 +254,23 @@ def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
                 y += 1
             runs.append((y0, y))
         y += 1
-    bars = [r for r in runs if r[0] > 0.02 * H and r[1] < 0.9 * H and r[1] - r[0] >= 10]
-    if not bars:
-        return None
-    bar_end = bars[0][1]
 
-    # 上: バー直下の水面・縁の横線（横に長い明るい線）の下端
+    # 水槽の内側 = 黒い紙が透けて見える暗い行のまとまり（中央の列で見る）
+    dk = ndi.uniform_filter1d((gray[:, int(0.2 * W):int(0.7 * W)] < 0.5).mean(1), 9)
+    inside = np.where(dk > 0.5)[0]
+    if len(inside) == 0:
+        return None
+    parts = np.split(inside, np.where(np.diff(inside) > max(3, int(0.02 * H)))[0] + 1)
+    part = max(parts, key=len)
+    r0 = int(part[0])
+    if part[-1] - r0 < 0.15 * H:
+        return None
+
+    # 上: 暗い領域のすぐ上にある明るい帯（白いバーなど）の下端から、水槽の縁の横線を探す
+    above = [r for r in runs if r[1] <= r0 + 0.02 * H and r[1] >= r0 - 0.15 * H and r[1] - r[0] >= 10]
+    bar_end = above[-1][1] if above else max(0, r0 - int(0.06 * H))
     cx0, cx1 = int(0.15 * W), int(0.6 * W)
-    win = gray[bar_end:bar_end + int(0.04 * H), cx0:cx1]
+    win = gray[bar_end:max(bar_end + int(0.04 * H), r0 + int(0.02 * H)), cx0:cx1]
     hl = (win - ndi.grey_opening(win, size=(15, 1))).mean(1)
     rows = np.where(hl > max(0.1, 5 * float(np.median(hl))))[0]
     if len(rows):  # 縁の線のまとまりのうち一番上のもの（その下の水面の線まで下げると根元が切れる）
@@ -256,7 +278,7 @@ def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
         end = rows[gaps[0]] if len(gaps) else rows[-1]
         top = bar_end + int(end) + 4
     else:
-        top = bar_end + int(0.005 * H)
+        top = max(bar_end + int(0.005 * H), r0)
 
     # 左右: 縦線の強さ
     band = gray[top + int(0.05 * H): top + int(0.35 * H)]
@@ -278,6 +300,8 @@ def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
     up = np.where(inner[start:] > max(0.65, base + 0.2))[0]
     bottom = (start + int(up[0]) if len(up) else H) - max(3, int(0.004 * H))
     if bottom - top < 0.1 * H:
+        return None
+    if float(np.median(gray[top:bottom, left:right])) > 0.55:  # 内側が明るい＝水槽ではない
         return None
     return left, top, right - left, bottom - top
 
