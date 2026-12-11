@@ -285,10 +285,11 @@ def analyze(path: Path, args) -> dict:
     if args.blur > 0:
         work = filters.gaussian(work, sigma=args.blur)
 
-    roi = args.roi
+    roi, roi_from = args.roi, ("指定" if args.roi else "画像全体")
     if roi == "auto":
-        roi = detect_tank(gray)
+        roi, roi_from = detect_tank(gray), "自動"
         if roi is None:
+            roi_from = "画像全体（水槽が見つからない）"
             print(f"{path.name}: 水槽の位置が分からないため、画像全体を測ります", file=sys.stderr)
     x, y, w, h = roi if roi else (0, 0, W, H)
     x, y = max(0, x), max(0, y)
@@ -323,7 +324,7 @@ def analyze(path: Path, args) -> dict:
     sk[y:y + h, x:x + w] = sk_sub
     split = args.split if args.split is not None else x + w / 2
     mark = find_scale_mark(rgb, args.mark_mm) if args.mark_mm else None
-    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "mark": mark}
+    return {"gray": gray, "sk": sk, "chains": chains, "thr": thr, "split": split, "roi": (x, y, w, h), "roi_from": roi_from, "mark": mark}
 
 
 def prune_spurs(sk: np.ndarray, n: int) -> np.ndarray:
@@ -405,7 +406,59 @@ def parse_roi(s: str):
     return tuple(v)  # type: ignore[return-value]
 
 
-def main(argv=None) -> int:
+def make_args(**over) -> argparse.Namespace:
+    """コマンドラインの既定値で設定を作る（アプリから使う）。"""
+    args = build_parser().parse_args(["_"])
+    for k, v in over.items():
+        setattr(args, k, v)
+    if args.dpi:
+        args.px_per_mm = args.dpi / 25.4
+    return args
+
+
+def measure_image(path: Path, args) -> dict:
+    """1 枚の画像を測る。rows は CSV の行（longest なら左・右の 2 行）。"""
+    res = analyze(path, args)
+    thr255 = round(res["thr"] * 255, 1)
+    mark_px = ""
+    if args.mark_mm:  # 画像ごとに印を測る。見つからなければ mm は空欄（別の値で代用しない）
+        if res["mark"]:
+            scale, source, mark_px = res["mark"]["px_per_mm"], "印", round(res["mark"]["length_px"], 1)
+        else:
+            scale, source = None, "印が見つからない"
+    else:
+        scale, source = args.px_per_mm, ("指定値" if args.px_per_mm else "")
+    min_px = args.min_mm * scale if scale else args.min_px
+    mm = lambda px: round(px / scale, 2) if scale else ""
+    extra = {"mark_px": mark_px, "px_per_mm": round(scale, 4) if scale else "",
+             "mm_per_px": round(1 / scale, 5) if scale else "", "scale_from": source}
+    rows, picked, cands = [], [], []
+    if args.mode == "total":
+        L = sum(chain_length(ch, args.step) for ch in res["chains"])
+        rows.append({"file": path.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
+    else:
+        rx, ry, rw, rh = res["roi"]
+        band = ry + rh * args.top_band if args.top_band > 0 else float("inf")
+        cands = [c for c in longest_paths(res["chains"], args.step)
+                 if c["length"] >= min_px and c["base"][0] <= band]
+        for side, test in (("左", lambda c: c["base"][1] < res["split"]), ("右", lambda c: c["base"][1] >= res["split"])):
+            best = max((c for c in cands if test(c)), key=lambda c: c["length"], default=None)
+            row = {"file": path.name, "side": side, "length_px": "", "length_mm": "", **extra,
+                   "base_x": "", "base_y": "", "tip_x": "", "tip_y": "", "threshold": thr255, "note": ""}
+            if best:
+                picked.append(best)
+                best["side"] = side
+                row.update(length_px=round(best["length"], 1), length_mm=mm(best["length"]),
+                           base_x=int(best["base"][1]), base_y=int(best["base"][0]),
+                           tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
+            else:
+                row["note"] = "検出なし"
+            rows.append(row)
+    return {"rows": rows, "picked": picked, "cands": cands, "res": res, "scale": scale,
+            "roi": res["roi"], "roi_from": res["roi_from"], "split": res["split"], "mark": res["mark"], "shape": res["gray"].shape}
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="根の長さを一括測定して CSV に出力")
     ap.add_argument("inputs", nargs="+", help="画像ファイルまたはフォルダ")
     g = ap.add_mutually_exclusive_group()
@@ -437,6 +490,11 @@ def main(argv=None) -> int:
     ap.add_argument("--step", type=int, default=5, help="長さを測るときに線を結ぶ間隔(px)。既定5")
     ap.add_argument("--out", default="root_lengths.csv", help="結果 CSV")
     ap.add_argument("--overlay-dir", help="確認用画像の保存先（緑＝採用した根、赤＝その他）")
+    return ap
+
+
+def main(argv=None) -> int:
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     if args.dpi:
@@ -453,47 +511,17 @@ def main(argv=None) -> int:
 
     rows = []
     for f in files:
-        res = analyze(f, args)
-        thr255 = round(res["thr"] * 255, 1)
-        mark_px = ""
-        if args.mark_mm:  # 画像ごとに印を測る。見つからなければ mm は空欄（別の値で代用しない）
-            if res["mark"]:
-                scale, source, mark_px = res["mark"]["px_per_mm"], "印", round(res["mark"]["length_px"], 1)
+        r = measure_image(f, args)
+        rows += r["rows"]
+        if args.mark_mm and not r["mark"]:
+            print(f"{f.name}: スケールの印が見つかりません。mm は空欄になります", file=sys.stderr)
+        for row in r["rows"]:
+            side = f" {row['side']}" if "side" in row else ""
+            if row["length_px"] == "":
+                print(f"{f.name}{side}: 検出なし")
             else:
-                scale, source = None, "印が見つからない"
-                print(f"{f.name}: スケールの印が見つかりません。mm は空欄になります", file=sys.stderr)
-        else:
-            scale, source = args.px_per_mm, ("指定値" if args.px_per_mm else "")
-        min_px = args.min_mm * scale if scale else args.min_px
-        mm = lambda px: round(px / scale, 2) if scale else ""
-        extra = {"mark_px": mark_px, "px_per_mm": round(scale, 4) if scale else "",
-                 "mm_per_px": round(1 / scale, 5) if scale else "", "scale_from": source}
-        if args.mode == "total":
-            L = sum(chain_length(ch, args.step) for ch in res["chains"])
-            rows.append({"file": f.name, "length_px": round(L, 1), "length_mm": mm(L), **extra, "threshold": thr255})
-            print(f"{f.name}: 総延長 {round(L, 1)} px {mm(L)}")
-            picked = []
-        else:
-            rx, ry, rw, rh = res["roi"]
-            band = ry + rh * args.top_band if args.top_band > 0 else float("inf")
-            cands = [c for c in longest_paths(res["chains"], args.step)
-                     if c["length"] >= min_px and c["base"][0] <= band]
-            picked = []
-            for side, test in (("左", lambda c: c["base"][1] < res["split"]), ("右", lambda c: c["base"][1] >= res["split"])):
-                mine = [c for c in cands if test(c)]
-                best = max(mine, key=lambda c: c["length"], default=None)
-                row = {"file": f.name, "side": side, "length_px": "", "length_mm": "", **extra,
-                       "base_x": "", "base_y": "", "tip_x": "", "tip_y": "", "threshold": thr255, "note": ""}
-                if best:
-                    picked.append(best)
-                    row.update(length_px=round(best["length"], 1), length_mm=mm(best["length"]),
-                               base_x=int(best["base"][1]), base_y=int(best["base"][0]),
-                               tip_x=int(best["tip"][1]), tip_y=int(best["tip"][0]))
-                else:
-                    row["note"] = "検出なし"
-                rows.append(row)
-                txt = f"{row['length_px']} px {row['length_mm']}{' mm' if scale and best else ''}" if best else "検出なし"
-                print(f"{f.name} {side}: {txt}")
+                print(f"{f.name}{side}: {row['length_px']} px {row['length_mm']}{' mm' if row['length_mm'] != '' else ''}")
+        res, picked = r["res"], r["picked"]
         if args.overlay_dir:
             save_overlay(res, picked, Path(args.overlay_dir) / f"{f.stem}_overlay.png")
 

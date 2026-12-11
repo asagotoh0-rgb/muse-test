@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""根の長さ 自動計測ツール (デスクトップ版)
+
+画像を追加すると、1 枚ずつ自動で
+  水槽の位置を見つける → 緑テープの 10 cm の印を測る → 左右それぞれ最も長い根を測る
+を行い、結果を一覧に表示します。計測の中身は root_length.py と同じです。
+
+起動: start_root_tool.bat をダブルクリック (または python root_tool.py)
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import os
+import queue
+import threading
+import traceback
+from pathlib import Path
+
+import numpy as np
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+
+import root_length as rl
+
+APP_NAME = "根の長さ 自動計測"
+APP_DIR = Path(__file__).resolve().parent
+LAST_SETTINGS = APP_DIR / "root_last_settings.json"
+IMAGE_TYPES = [("画像", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.JPG *.JPEG *.PNG *.TIF *.TIFF *.BMP"),
+               ("すべて", "*.*")]
+SIDE_COLORS = {"左": "#3cff6e", "右": "#3cff6e"}
+ROI_COLOR = "#ffd84d"
+MARK_COLOR = "#4de6ff"
+CAND_COLOR = "#ff8a3d"
+
+# 計測条件: (キー, 見出し, 既定値, 単位・説明)
+NUM_FIELDS = [
+    ("mark_mm", "目印の長さ", 100.0, "mm (緑テープの黒線)", False),
+    ("min_mm", "最短の根", 3.0, "mm より短いものは無視", False),
+    ("top_pct", "根元の位置", 20.0, "% (範囲の上から)", False),
+    ("background", "背景ムラ除去", 15.0, "px (0 で無効)", True),
+    ("blob_pct", "太い塊の除去", 0.4, "% (スポンジ等。0 で無効)", True),
+    ("blur", "ぼかし", 1.0, "(ノイズが多いとき大きく)", True),
+    ("min_size", "ゴミの除去", 80.0, "px より小さい塊を消す", True),
+]
+DEFAULTS = {k: v for k, _, v, _, _ in NUM_FIELDS}
+DEFAULTS.update(threshold="自動 (大津)", invert=False, output_dir="", output_csv=True,
+                output_overlay=True, copy_header=True, last_dir="")
+
+
+def fmt(v, nd=1):
+    return "" if v in ("", None) else f"{v:.{nd}f}"
+
+
+def load_font(size):
+    for name in ("meiryo.ttc", "YuGothM.ttc", "msgothic.ttc", "NotoSansCJK-Regular.ttc",
+                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size), name != "DejaVuSans.ttf"
+        except OSError:
+            continue
+    return ImageFont.load_default(), False
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        self.files: list[Path] = []
+        self.items: dict[Path, dict] = {}   # パス → {"status", "data", "error", "roi"}
+        self.cur: Path | None = None        # 表示中の画像
+        self.img: Image.Image | None = None
+        self.photo = None
+        self.scale = 1.0
+        self.zoom = 1.0
+        self.center = None
+        self.ox = self.oy = 0.0
+        self.pan = None
+        self.drag = None
+        self._after = {}
+        self.last_dir = ""
+        self.q = queue.Queue()              # ワーカー → 画面
+        self.jobs = queue.Queue()           # 画面 → ワーカー
+        self.gen = 0                        # 中止したら増やす (古い仕事は捨てる)
+        self.n_total = self.n_done = 0
+        self.saving = False
+
+        self.vars = {k: tk.StringVar(value=f"{v:g}") for k, v in DEFAULTS.items() if isinstance(v, float)}
+        self.threshold = tk.StringVar(value=DEFAULTS["threshold"])
+        self.invert = tk.BooleanVar(value=False)
+        self.out_dir = tk.StringVar()
+        self.out_csv = tk.BooleanVar(value=True)
+        self.out_overlay = tk.BooleanVar(value=True)
+        self.copy_header = tk.BooleanVar(value=True)
+        self.show_cands = tk.BooleanVar(value=True)
+        self.preset_label = tk.StringVar(value="(なし)")
+        self.zoom_label = tk.StringVar()
+        self.pixel_info = tk.StringVar()
+        self.status = tk.StringVar(value="「ファイルを追加…」か「フォルダごと追加…」で画像を選ぶと、自動で計測します")
+        self.res_left = tk.StringVar(value="左: —")
+        self.res_right = tk.StringVar(value="右: —")
+        self.res_scale = tk.StringVar(value="")
+        self.res_roi = tk.StringVar(value="")
+        self.res_note = tk.StringVar(value="")
+
+        self._build()
+        if LAST_SETTINGS.exists():
+            try:
+                self.apply_settings(json.loads(LAST_SETTINGS.read_text(encoding="utf-8")))
+                self.preset_label.set("前回の設定")
+            except Exception:
+                pass
+        threading.Thread(target=self._worker, daemon=True).start()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self.poll_queue)
+
+    # ---------- 画面の組み立て ----------
+    def _build(self):
+        root = self.root
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(0, weight=1)
+        pad = dict(padx=6, pady=4)
+
+        # 左: 画像一覧 (結果つき)
+        left = ttk.LabelFrame(root, text="画像ファイル")
+        left.grid(row=0, column=0, sticky="nsew", **pad)
+        left.rowconfigure(0, weight=1)
+        cols = ("left", "right", "state")
+        self.tree = ttk.Treeview(left, columns=cols, selectmode="extended", height=20)
+        self.tree.heading("#0", text="画像")
+        self.tree.heading("left", text="左 mm")
+        self.tree.heading("right", text="右 mm")
+        self.tree.heading("state", text="状態")
+        self.tree.column("#0", width=170, stretch=True)
+        for c, w in (("left", 62), ("right", 62), ("state", 70)):
+            self.tree.column(c, width=w, anchor="e" if c != "state" else "center", stretch=False)
+        self.tree.grid(row=0, column=0, columnspan=2, sticky="nsew")
+        sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        sb.grid(row=0, column=2, sticky="ns")
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.preview_selected())
+        self.tree.tag_configure("ng", foreground="#c03020")
+        ttk.Button(left, text="ファイルを追加…", command=self.add_files).grid(row=1, column=0, sticky="ew")
+        ttk.Button(left, text="フォルダごと追加…", command=self.add_folder).grid(row=1, column=1, sticky="ew")
+        ttk.Button(left, text="選択を削除", command=self.remove_files).grid(row=2, column=0, sticky="ew")
+        ttk.Button(left, text="全てクリア", command=self.clear_files).grid(row=2, column=1, sticky="ew")
+        ttk.Label(left, text="追加すると自動で計測します (なぞる作業は不要)",
+                  foreground="#555").grid(row=3, column=0, columnspan=3, sticky="w")
+
+        # 中央: プレビュー
+        mid = ttk.Frame(root)
+        mid.grid(row=0, column=1, sticky="nsew", **pad)
+        mid.columnconfigure(0, weight=1)
+        mid.rowconfigure(1, weight=1)
+        tb = ttk.Frame(mid)
+        tb.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 2))
+        ttk.Button(tb, text="全体表示", width=8, command=self.zoom_fit).pack(side="left")
+        ttk.Button(tb, text="100%", width=6, command=self.zoom_100).pack(side="left", padx=2)
+        ttk.Button(tb, text="＋", width=3, command=lambda: self.zoom_by(1.5)).pack(side="left")
+        ttk.Button(tb, text="−", width=3, command=lambda: self.zoom_by(1 / 1.5)).pack(side="left", padx=2)
+        ttk.Label(tb, textvariable=self.zoom_label, width=7).pack(side="left", padx=4)
+        ttk.Checkbutton(tb, text="候補の線も表示", variable=self.show_cands,
+                        command=self.draw_overlay).pack(side="left", padx=4)
+        ttk.Label(tb, text="ホイール: 拡大・縮小 / 右ドラッグ: 移動 / 左ドラッグ: 測定範囲を指定し直す",
+                  foreground="#555").pack(side="left", padx=8)
+
+        self.canvas = tk.Canvas(mid, width=820, height=620, bg="#202020", highlightthickness=0,
+                                cursor="crosshair")
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.vbar = ttk.Scrollbar(mid, orient="vertical", command=lambda *a: self._scroll("y", *a))
+        self.vbar.grid(row=1, column=1, sticky="ns")
+        self.hbar = ttk.Scrollbar(mid, orient="horizontal", command=lambda *a: self._scroll("x", *a))
+        self.hbar.grid(row=2, column=0, sticky="ew")
+        c = self.canvas
+        c.bind("<ButtonPress-1>", self.on_press)
+        c.bind("<B1-Motion>", self.on_motion)
+        c.bind("<ButtonRelease-1>", self.on_release)
+        for b in ("2", "3"):
+            c.bind(f"<ButtonPress-{b}>", self.on_pan_start)
+            c.bind(f"<B{b}-Motion>", self.on_pan)
+            c.bind(f"<ButtonRelease-{b}>", self.on_pan_end)
+        c.bind("<MouseWheel>", lambda e: self.zoom_by(1.25 if e.delta > 0 else 1 / 1.25, e.x, e.y))
+        c.bind("<Button-4>", lambda e: self.zoom_by(1.25, e.x, e.y))          # Linux
+        c.bind("<Button-5>", lambda e: self.zoom_by(1 / 1.25, e.x, e.y))
+        c.bind("<Motion>", self.on_hover)
+        c.bind("<Leave>", lambda e: self.pixel_info.set(""))
+        c.bind("<Configure>", lambda e: self._debounce("redraw", 80, self.show_image))
+        ttk.Label(mid, textvariable=self.pixel_info, foreground="#333").grid(row=3, column=0, columnspan=2, sticky="w")
+        ttk.Label(mid, text="緑 = 測った根 (根元→先端)  黄 = 測定範囲 (点線で左右を分ける)  "
+                            "水色 = 10 cm の印  橙 = 採用しなかった候補",
+                  foreground="#555").grid(row=4, column=0, columnspan=2, sticky="w")
+
+        # 右: 結果と設定
+        right = ttk.Frame(root)
+        right.grid(row=0, column=2, sticky="ns", **pad)
+
+        rf = ttk.LabelFrame(right, text="この画像の結果")
+        rf.pack(fill="x", pady=(0, 6))
+        big = ("", 15, "bold")
+        ttk.Label(rf, textvariable=self.res_left, font=big).grid(row=0, column=0, sticky="w", padx=4)
+        ttk.Label(rf, textvariable=self.res_right, font=big).grid(row=0, column=1, sticky="w", padx=12)
+        ttk.Label(rf, textvariable=self.res_scale).grid(row=1, column=0, columnspan=2, sticky="w", padx=4)
+        ttk.Label(rf, textvariable=self.res_roi).grid(row=2, column=0, columnspan=2, sticky="w", padx=4)
+        ttk.Label(rf, textvariable=self.res_note, foreground="#c03020", wraplength=330).grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=4)
+        self.btn_auto_roi = ttk.Button(rf, text="測定範囲を自動に戻す", command=self.reset_roi, state="disabled")
+        self.btn_auto_roi.grid(row=4, column=0, columnspan=2, sticky="w", padx=4, pady=(2, 4))
+
+        pf = ttk.LabelFrame(right, text="設定ファイル (計測条件の保存/読込)")
+        ttk.Button(pf, text="設定を保存…", command=self.save_preset).grid(row=0, column=0, sticky="ew", padx=2)
+        ttk.Button(pf, text="設定を読込…", command=self.load_preset).grid(row=0, column=1, sticky="ew", padx=2)
+        ttk.Label(pf, text="読込中:").grid(row=1, column=0, sticky="e")
+        ttk.Label(pf, textvariable=self.preset_label, wraplength=220).grid(row=1, column=1, sticky="w")
+        ttk.Label(pf, text="前回使った設定は起動時に自動で読み込まれます",
+                  foreground="#555").grid(row=2, column=0, columnspan=2, sticky="w")
+
+        cf = ttk.LabelFrame(right, text="計測条件 (変えたら「再計測」)")
+        self.adv = ttk.Frame(cf)        # 詳細な条件 (ふだんは隠す)
+        r = ra = 0
+        for key, label, _, unit, adv in NUM_FIELDS:
+            parent, row = (self.adv, ra) if adv else (cf, r)
+            ttk.Label(parent, text=label, width=10, anchor="e").grid(row=row, column=0, sticky="e")
+            ttk.Spinbox(parent, from_=0, to=100000, increment=1 if key != "blob_pct" else 0.1, width=7,
+                        textvariable=self.vars[key]).grid(row=row, column=1, sticky="w")
+            ttk.Label(parent, text=unit, foreground="#555").grid(row=row, column=2, columnspan=2, sticky="w")
+            if adv:
+                ra += 1
+            else:
+                r += 1
+        ttk.Label(self.adv, text="しきい値", width=10, anchor="e").grid(row=ra, column=0, sticky="e")
+        ttk.Combobox(self.adv, textvariable=self.threshold, values=["自動 (大津)", "20", "30", "40", "60"],
+                     width=10).grid(row=ra, column=1, columnspan=2, sticky="w")
+        ttk.Label(self.adv, text="0〜255", foreground="#555").grid(row=ra, column=3, sticky="w")
+        ttk.Checkbutton(self.adv, text="白い背景に黒い根 (明暗反転)", variable=self.invert).grid(
+            row=ra + 1, column=1, columnspan=3, sticky="w")
+        ttk.Button(self.adv, text="既定値に戻す", command=self.reset_conditions).grid(
+            row=ra + 2, column=1, columnspan=3, sticky="w", pady=2)
+        self.show_adv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cf, text="詳細な条件を表示 (うまく測れないとき)", variable=self.show_adv,
+                        command=lambda: self.adv.grid() if self.show_adv.get() else self.adv.grid_remove()).grid(
+            row=r, column=0, columnspan=4, sticky="w")
+        self.adv.grid(row=r + 1, column=0, columnspan=4, sticky="w")
+        self.adv.grid_remove()
+        r += 2
+        ttk.Label(cf, text="出力先").grid(row=r, column=0, sticky="e")
+        ttk.Entry(cf, textvariable=self.out_dir, width=22).grid(row=r, column=1, columnspan=2, sticky="ew")
+        ttk.Button(cf, text="参照…", command=self.choose_out_dir).grid(row=r, column=3, sticky="w")
+        r += 1
+        ttk.Label(cf, text="空欄 = 画像と同じフォルダ", foreground="#555").grid(row=r, column=1, columnspan=3, sticky="w")
+        r += 1
+        ttk.Label(cf, text="出力形式").grid(row=r, column=0, sticky="e")
+        ttk.Checkbutton(cf, text="結果CSV", variable=self.out_csv).grid(row=r, column=1, columnspan=1, sticky="w")
+        ttk.Checkbutton(cf, text="確認画像 (_check.png)", variable=self.out_overlay).grid(
+            row=r, column=2, columnspan=2, sticky="w")
+
+        rn = ttk.LabelFrame(right, text="計測・結果の取り出し")
+        for f in (rn, cf, pf):   # 大事なボタンが画面の下に隠れないよう、計測を上に置く
+            f.pack(fill="x", pady=(0, 6))
+        self.btn_sel = ttk.Button(rn, text="選択した画像を再計測", command=lambda: self.run(False))
+        self.btn_sel.pack(fill="x", padx=4, pady=2)
+        self.btn_all = ttk.Button(rn, text="リストの全画像を再計測 (一括)", command=lambda: self.run(True))
+        self.btn_all.pack(fill="x", padx=4, pady=2)
+        self.btn_cancel = ttk.Button(rn, text="中止", command=self.cancel, state="disabled")
+        self.btn_cancel.pack(fill="x", padx=4, pady=2)
+        self.pbar = ttk.Progressbar(rn, maximum=1.0)
+        self.pbar.pack(fill="x", padx=4, pady=4)
+        ttk.Label(rn, textvariable=self.status, wraplength=330).pack(fill="x", padx=4, pady=(0, 4))
+        self.btn_save = ttk.Button(rn, text="結果を保存 (CSV・確認画像)", command=self.save_results)
+        self.btn_save.pack(fill="x", padx=4, pady=2)
+        kf = ttk.Frame(rn)
+        kf.pack(fill="x", padx=4, pady=(0, 4))
+        ttk.Button(kf, text="Excel用にコピー", command=self.copy_results).pack(side="left", expand=True, fill="x")
+        ttk.Checkbutton(kf, text="見出しも含める", variable=self.copy_header).pack(side="left", padx=4)
+
+    def _debounce(self, key, ms, fn):
+        if key in self._after:
+            self.root.after_cancel(self._after[key])
+        self._after[key] = self.root.after(ms, fn)
+
+    # ---------- 設定 ----------
+    def conditions(self) -> dict:
+        """画面の計測条件を読む。数値でなければ ValueError。"""
+        s = {k: float(self.vars[k].get()) for k in self.vars}
+        t = self.threshold.get().strip()
+        if not t or t.startswith("自動") or t.lower() == "otsu":
+            t = "otsu"
+        else:
+            float(t)
+        s.update(threshold=t, invert=self.invert.get())
+        return s
+
+    def make_args(self, s, roi="auto"):
+        return rl.make_args(
+            mark_mm=s["mark_mm"], min_mm=s["min_mm"], top_band=s["top_pct"] / 100,
+            background=int(s["background"]), blob=s["blob_pct"] / 100, blur=s["blur"],
+            min_size=int(s["min_size"]), threshold=s["threshold"], invert=s["invert"], roi=roi)
+
+    def collect_settings(self):
+        s = self.conditions()
+        return {"tool": APP_NAME, "version": 1, **s,
+                "output_dir": self.out_dir.get().strip(), "output_csv": self.out_csv.get(),
+                "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
+                "last_dir": self.last_dir}
+
+    def apply_settings(self, s):
+        for k, var in self.vars.items():
+            var.set(f"{float(s.get(k, DEFAULTS[k])):g}")
+        t = s.get("threshold", "otsu")
+        self.threshold.set(DEFAULTS["threshold"] if t == "otsu" else str(t))
+        self.invert.set(bool(s.get("invert", False)))
+        self.out_dir.set(s.get("output_dir", ""))
+        self.out_csv.set(s.get("output_csv", True))
+        self.out_overlay.set(s.get("output_overlay", True))
+        self.copy_header.set(s.get("copy_header", True))
+        if s.get("last_dir") and Path(s["last_dir"]).is_dir():
+            self.last_dir = s["last_dir"]
+
+    def reset_conditions(self):
+        keep = {"output_dir": self.out_dir.get(), "output_csv": self.out_csv.get(),
+                "output_overlay": self.out_overlay.get(), "copy_header": self.copy_header.get(),
+                "last_dir": self.last_dir}
+        self.apply_settings({**DEFAULTS, **keep, "threshold": "otsu"})
+
+    def save_last(self):
+        try:
+            LAST_SETTINGS.write_text(json.dumps(self.collect_settings(), ensure_ascii=False, indent=2),
+                                     encoding="utf-8")
+        except Exception:
+            pass
+
+    def save_preset(self):
+        try:
+            s = self.collect_settings()
+        except ValueError:
+            messagebox.showerror(APP_NAME, "計測条件には数値を入力してください")
+            return
+        p = filedialog.asksaveasfilename(title="設定を保存", defaultextension=".json",
+                                         filetypes=[("設定ファイル", "*.json")])
+        if p:
+            Path(p).write_text(json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.preset_label.set(Path(p).name)
+
+    def load_preset(self):
+        p = filedialog.askopenfilename(title="設定を読込", filetypes=[("設定ファイル", "*.json")])
+        if not p:
+            return
+        try:
+            self.apply_settings(json.loads(Path(p).read_text(encoding="utf-8")))
+            self.preset_label.set(Path(p).name)
+            if self.files and messagebox.askyesno(APP_NAME, "読み込んだ条件で全画像を再計測しますか?"):
+                self.run(True)
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"設定ファイルを読み込めません:\n{e}")
+
+    def choose_out_dir(self):
+        d = filedialog.askdirectory(title="結果の出力先フォルダ")
+        if d:
+            self.out_dir.set(d)
+
+    # ---------- ファイル ----------
+    def add_files(self):
+        paths = filedialog.askopenfilenames(title="画像を選択", initialdir=self.last_dir or None,
+                                            filetypes=IMAGE_TYPES)
+        if paths:
+            self.last_dir = str(Path(paths[0]).parent)
+            self._add_paths([Path(p) for p in paths])
+
+    def add_folder(self):
+        d = filedialog.askdirectory(title="画像が入っているフォルダを選択", initialdir=self.last_dir or None)
+        if not d:
+            return
+        self.last_dir = d
+        paths = sorted(p for p in Path(d).iterdir() if p.is_file() and p.suffix.lower() in rl.IMAGE_EXTS)
+        if not paths:
+            messagebox.showinfo(APP_NAME, "このフォルダには画像がありません")
+            return
+        self._add_paths(paths)
+
+    def _add_paths(self, paths):
+        new = [p for p in paths if p not in self.items]
+        for p in new:
+            self.files.append(p)
+            self.items[p] = {"status": "待ち", "data": None, "error": None, "roi": None}
+            self.tree.insert("", "end", iid=str(p), text=p.name, values=("", "", "待ち"))
+        if new and self.cur is None:
+            self.tree.selection_set(str(new[0]))
+            self.tree.see(str(new[0]))
+        self.enqueue(new)
+
+    def remove_files(self):
+        for iid in self.tree.selection():
+            p = Path(iid)
+            self.tree.delete(iid)
+            self.files.remove(p)
+            self.items.pop(p, None)
+            if p == self.cur:
+                self.cur, self.img = None, None
+                self.canvas.delete("all")
+                self.show_result()
+
+    def clear_files(self):
+        self.cancel()
+        self.tree.delete(*self.tree.get_children())
+        self.files.clear()
+        self.items.clear()
+        self.cur, self.img = None, None
+        self.canvas.delete("all")
+        self.show_result()
+
+    def selected_files(self):
+        return [Path(i) for i in self.tree.selection()]
+
+    # ---------- 計測 (裏で 1 枚ずつ) ----------
+    def enqueue(self, paths):
+        if not paths:
+            return
+        try:
+            s = self.conditions()
+        except ValueError:
+            messagebox.showerror(APP_NAME, "計測条件には数値を入力してください")
+            return
+        if self.n_done >= self.n_total:
+            self.n_total = self.n_done = 0
+        for p in paths:
+            it = self.items[p]
+            it["status"] = "待ち"
+            self.update_row(p)
+            self.jobs.put(("measure", self.gen, p, self.make_args(s, it["roi"] or "auto")))
+            self.n_total += 1
+        self.btn_cancel.configure(state="normal")
+        self.update_progress()
+
+    def run(self, all_files):
+        paths = list(self.files) if all_files else self.selected_files()
+        if not paths:
+            messagebox.showinfo(APP_NAME, "計測する画像がありません")
+            return
+        self.save_last()
+        self.enqueue(paths)
+
+    def cancel(self):
+        self.gen += 1
+        try:
+            while True:
+                self.jobs.get_nowait()
+        except queue.Empty:
+            pass
+        for p, it in self.items.items():
+            if it["status"] in ("待ち", "計測中"):
+                it["status"] = "中止"
+                self.update_row(p)
+        self.n_total = self.n_done = 0
+        self.btn_cancel.configure(state="disabled")
+        self.pbar["value"] = 0
+        self.status.set("中止しました")
+
+    def _worker(self):
+        while True:
+            job = self.jobs.get()
+            kind, gen = job[0], job[1]
+            if gen != self.gen:
+                continue
+            if kind == "measure":
+                _, _, p, args = job
+                self.q.put(("start", gen, p))
+                try:
+                    r = rl.measure_image(p, args)
+                    r.pop("res", None)             # 大きい配列は持たない
+                    self.q.put(("measured", gen, p, r, None))
+                except Exception as e:
+                    self.q.put(("measured", gen, p, None, f"{type(e).__name__}: {e}"))
+            elif kind == "save":
+                _, _, items, out_dir, opts = job
+                try:
+                    self.q.put(("saved", gen, self._write_outputs(items, out_dir, opts, gen), None))
+                except Exception as e:
+                    self.q.put(("saved", gen, None, str(e)))
+
+    def poll_queue(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[1] != self.gen:
+                    continue
+                if m[0] == "start":
+                    p = m[2]
+                    if p in self.items:
+                        self.items[p]["status"] = "計測中"
+                        self.update_row(p)
+                        self.status.set(f"計測中 ({self.n_done + 1}/{self.n_total}): {p.name}")
+                elif m[0] == "measured":
+                    _, _, p, r, err = m
+                    self.n_done += 1
+                    if p in self.items:
+                        it = self.items[p]
+                        it["data"], it["error"] = r, err
+                        it["status"] = "エラー" if err else ("印なし" if not r["mark"] else "OK")
+                        self.update_row(p)
+                        if p == self.cur:
+                            self.show_result()
+                            self.draw_overlay()
+                    self.update_progress()
+                elif m[0] == "saveprog":
+                    _, _, i, n, name = m
+                    self.status.set(f"保存中 ({i + 1}/{n}): {name}")
+                    self.pbar["value"] = i / n
+                elif m[0] == "saved":
+                    self.saving = False
+                    self.btn_save.configure(state="normal")
+                    self.pbar["value"] = 1.0
+                    _, _, written, err = m
+                    if err:
+                        self.status.set("保存できませんでした")
+                        messagebox.showerror(APP_NAME, err)
+                    else:
+                        self.status.set(f"保存しました ({len(written)} ファイル)")
+                        messagebox.showinfo(APP_NAME, "保存しました:\n" + "\n".join(written[:15]) +
+                                            (f"\n… ほか {len(written) - 15} ファイル" if len(written) > 15 else ""))
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll_queue)
+
+    def update_progress(self):
+        if self.n_total == 0:
+            return
+        self.pbar["value"] = self.n_done / self.n_total
+        if self.n_done >= self.n_total:
+            done = [it for it in self.items.values() if it["data"] or it["error"]]
+            ng = sum(1 for it in done if it["status"] != "OK")
+            self.status.set(f"計測完了: {self.n_total} 枚" + (f" (うち要確認 {ng} 枚)" if ng else "") +
+                            "。「Excel用にコピー」か「結果を保存」で取り出せます")
+            self.btn_cancel.configure(state="disabled")
+
+    def update_row(self, p):
+        it = self.items.get(p)
+        if it is None or not self.tree.exists(str(p)):
+            return
+        lv = rv = ""
+        if it["data"] and it["status"] not in ("待ち", "計測中"):
+            sides = {row.get("side"): row for row in it["data"]["rows"]}
+            lv, rv = (self.length_text(sides.get(k)) for k in ("左", "右"))
+        state = it["status"] + (" (範囲指定)" if it["roi"] and it["status"] == "OK" else "")
+        self.tree.item(str(p), values=(lv, rv, state),
+                       tags=("ng",) if it["status"] in ("エラー", "印なし") else ())
+
+    @staticmethod
+    def length_text(row):
+        if not row or row["length_px"] == "":
+            return "なし"
+        return fmt(row["length_mm"], 1) if row["length_mm"] != "" else f"{row['length_px']:.0f}px"
+
+    # ---------- 結果の表示 ----------
+    def show_result(self):
+        it = self.items.get(self.cur) if self.cur else None
+        d = it["data"] if it else None
+        self.btn_auto_roi.configure(state="normal" if it and it["roi"] else "disabled")
+        if not it or not d:
+            msg = "計測待ち…" if it and it["status"] in ("待ち", "計測中") else "—"
+            self.res_left.set(f"左: {msg}")
+            self.res_right.set("右: —")
+            self.res_scale.set("")
+            self.res_roi.set("")
+            self.res_note.set(it["error"] if it and it["error"] else "")
+            return
+        sides = {row.get("side"): row for row in d["rows"]}
+        for k, var in (("左", self.res_left), ("右", self.res_right)):
+            row = sides.get(k)
+            if not row or row["length_px"] == "":
+                var.set(f"{k}: 検出なし")
+            elif row["length_mm"] != "":
+                var.set(f"{k}: {row['length_mm']:.1f} mm")
+            else:
+                var.set(f"{k}: {row['length_px']:.0f} px")
+        if d["mark"]:
+            self.res_scale.set(f"10 cm の印: {d['mark']['length_px']:.1f} px  →  {d['scale']:.3f} px/mm")
+        else:
+            self.res_scale.set("10 cm の印: 見つかりません")
+        x, y, w, h = d["roi"]
+        self.res_roi.set(f"測定範囲: {'手動で指定' if it['roi'] else d['roi_from']}  ({x}, {y}, {w}×{h})")
+        notes = []
+        if not d["mark"]:
+            notes.append("緑テープの黒線が見つからないため mm は出せません (px のみ)。")
+        if d["roi_from"].startswith("画像全体") and not it["roi"]:
+            notes.append("水槽が見つからないので画像全体を測りました。画像上を左ドラッグで範囲を指定してください。")
+        if any(r["length_px"] == "" for r in d["rows"]):
+            notes.append("根が見つからない側があります (育成不良なら問題ありません)。")
+        self.res_note.set("\n".join(notes))
+
+    # ---------- プレビュー ----------
+    def preview_selected(self):
+        sel = self.selected_files()
+        if not sel or sel[0] == self.cur:
+            return
+        p = sel[0]
+        try:
+            img = Image.fromarray(np.asarray(rl.load_image(p))).convert("RGB")
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"画像を開けません:\n{p}\n{e}")
+            return
+        size_changed = self.img is None or img.size != self.img.size
+        self.cur, self.img = p, img
+        if size_changed:
+            self.zoom, self.center = 1.0, None
+        self.show_result()
+        self.show_image()
+
+    MAX_PIXEL_SIZE = 32.0
+
+    def _canvas_size(self):
+        return max(self.canvas.winfo_width(), 50), max(self.canvas.winfo_height(), 50)
+
+    def _fit_scale(self):
+        w, h = self.img.size
+        cw, ch = self._canvas_size()
+        return min(cw / w, ch / h)
+
+    def _limit_zoom(self, zoom, fit):
+        return min(max(zoom, min(1.0, 1.0 / fit)), max(1.0, self.MAX_PIXEL_SIZE / fit))
+
+    def _clamp_view(self):
+        w, h = self.img.size
+        cw, ch = self._canvas_size()
+        fit = self._fit_scale()
+        self.zoom = self._limit_zoom(self.zoom, fit)
+        s = fit * self.zoom
+        cx, cy = self.center if self.center else (w / 2, h / 2)
+        hw, hh = cw / 2 / s, ch / 2 / s
+        cx = w / 2 if w * s <= cw else min(max(cx, hw), w - hw)
+        cy = h / 2 if h * s <= ch else min(max(cy, hh), h - hh)
+        self.center, self.scale = (cx, cy), s
+        self.ox, self.oy = cw / 2 - cx * s, ch / 2 - cy * s
+
+    def show_image(self):
+        if self.img is None:
+            return
+        self._clamp_view()
+        w, h = self.img.size
+        cw, ch = self._canvas_size()
+        s, ox, oy = self.scale, self.ox, self.oy
+        ix0, iy0 = max(0, int(np.floor(-ox / s))), max(0, int(np.floor(-oy / s)))
+        ix1, iy1 = min(w, int(np.ceil((cw - ox) / s))), min(h, int(np.ceil((ch - oy) / s)))
+        px0, py0 = round(ix0 * s + ox), round(iy0 * s + oy)
+        dw, dh = max(1, round(ix1 * s + ox) - px0), max(1, round(iy1 * s + oy) - py0)
+        crop = self.img.crop((ix0, iy0, ix1, iy1))
+        crop = crop.resize((dw, dh), Image.NEAREST if s >= 1 else Image.BILINEAR,
+                           reducing_gap=None if s >= 1 else 2.0)
+        self.photo = ImageTk.PhotoImage(crop)
+        self.canvas.delete("img")
+        self.canvas.create_image(px0, py0, anchor="nw", image=self.photo, tags="img")
+        self.canvas.tag_lower("img")
+        self.zoom_label.set(f"{s * 100:.0f}%")
+        self.hbar.set(max(0.0, -ox / (w * s)), min(1.0, (cw - ox) / (w * s)))
+        self.vbar.set(max(0.0, -oy / (h * s)), min(1.0, (ch - oy) / (h * s)))
+        self.draw_overlay()
+
+    def _c(self, x, y):
+        return x * self.scale + self.ox, y * self.scale + self.oy
+
+    def _path_coords(self, path):
+        pts = np.asarray(path, float)
+        if len(pts) > 2:  # 画面に描くだけなので間引く
+            k = max(1, int(1.5 / max(self.scale, 1e-3)))
+            pts = np.vstack([pts[::k], pts[-1:]])
+        xy = np.column_stack([pts[:, 1] * self.scale + self.ox, pts[:, 0] * self.scale + self.oy])
+        return xy.ravel().tolist()
+
+    def _label(self, x, y, text, color, anchor="w"):
+        c = self.canvas
+        t = c.create_text(x, y, text=text, fill=color, anchor=anchor, font=("", 12, "bold"), tags="ov")
+        bb = c.bbox(t)
+        r = c.create_rectangle(bb[0] - 3, bb[1] - 1, bb[2] + 3, bb[3] + 1, fill="#000000",
+                               outline="", stipple="gray50", tags="ov")
+        c.tag_lower(r, t)
+
+    def draw_overlay(self):
+        c = self.canvas
+        c.delete("ov")
+        it = self.items.get(self.cur) if self.cur else None
+        if self.img is None or not it or not it["data"]:
+            return
+        d = it["data"]
+        x, y, w, h = d["roi"]
+        c.create_rectangle(*self._c(x, y), *self._c(x + w, y + h), outline=ROI_COLOR, width=2, tags="ov")
+        sx = d["split"]
+        c.create_line(*self._c(sx, y), *self._c(sx, y + h), fill=ROI_COLOR, dash=(4, 4), tags="ov")
+        if d["mark"]:
+            (y1, x1), (y2, _) = d["mark"]["top"], d["mark"]["bottom"]
+            xa = x1 - 35
+            c.create_line(*self._c(xa, y1), *self._c(xa, y2), fill=MARK_COLOR, width=3, tags="ov")
+            for yy in (y1, y2):
+                c.create_line(*self._c(x1 - 60, yy), *self._c(x1 + 20, yy), fill=MARK_COLOR, width=2, tags="ov")
+            lx, ly = self._c(x1 + 25, (y1 + y2) / 2)
+            self._label(lx, ly, f"10 cm\n{d['mark']['length_px']:.0f} px", MARK_COLOR)
+        picked_ids = {id(p) for p in d["picked"]}
+        if self.show_cands.get():
+            for cand in d["cands"]:
+                if id(cand) not in picked_ids and len(cand["path"]) > 1:
+                    c.create_line(*self._path_coords(cand["path"]), fill=CAND_COLOR, width=1, tags="ov")
+        rows = {row.get("side"): row for row in d["rows"]}
+        for p in d["picked"]:
+            if len(p["path"]) > 1:
+                c.create_line(*self._path_coords(p["path"]), fill=SIDE_COLORS[p["side"]], width=3, tags="ov")
+            bx, by = self._c(p["base"][1], p["base"][0])
+            c.create_oval(bx - 4, by - 4, bx + 4, by + 4, outline="#ffffff", width=2, tags="ov")
+            tx, ty = self._c(p["tip"][1], p["tip"][0])
+            self._label(tx + 8, ty + 10, f"{p['side']} {self.length_text(rows.get(p['side']))}"
+                        + (" mm" if rows[p["side"]]["length_mm"] != "" else ""), SIDE_COLORS[p["side"]])
+
+    # ---------- 拡大・移動 ----------
+    def zoom_by(self, factor, x=None, y=None):
+        if self.img is None:
+            return
+        cw, ch = self._canvas_size()
+        if x is None:
+            x, y = cw / 2, ch / 2
+        ix, iy = (x - self.ox) / self.scale, (y - self.oy) / self.scale
+        fit = self._fit_scale()
+        self.zoom = self._limit_zoom(self.zoom * factor, fit)
+        s = fit * self.zoom
+        self.center = (ix + (cw / 2 - x) / s, iy + (ch / 2 - y) / s)
+        self.show_image()
+
+    def zoom_fit(self):
+        if self.img is not None:
+            self.zoom, self.center = 1.0, None
+            self.show_image()
+
+    def zoom_100(self):
+        if self.img is not None:
+            self.zoom = 1.0 / self._fit_scale()
+            self.show_image()
+
+    def on_pan_start(self, e):
+        if self.img is not None:
+            self.pan = (e.x, e.y, self.center)
+            self.canvas.configure(cursor="fleur")
+
+    def on_pan(self, e):
+        if self.img is None or not self.pan:
+            return
+        x0, y0, (cx, cy) = self.pan
+        self.center = (cx - (e.x - x0) / self.scale, cy - (e.y - y0) / self.scale)
+        self.show_image()
+
+    def on_pan_end(self, e):
+        self.pan = None
+        self.canvas.configure(cursor="crosshair")
+
+    def _scroll(self, axis, *args):
+        if self.img is None:
+            return
+        w, h = self.img.size
+        cw, ch = self._canvas_size()
+        size, view = (w, cw / self.scale) if axis == "x" else (h, ch / self.scale)
+        cx, cy = self.center
+        v = cx if axis == "x" else cy
+        if args[0] == "moveto":
+            v = float(args[1]) * size + view / 2
+        elif args[0] == "scroll":
+            v += int(args[1]) * view * (0.1 if args[2] == "units" else 0.9)
+        self.center = (v, cy) if axis == "x" else (cx, v)
+        self.show_image()
+
+    def _img_xy(self, e):
+        return (e.x - self.ox) / self.scale, (e.y - self.oy) / self.scale
+
+    def on_hover(self, e):
+        if self.img is None:
+            return
+        w, h = self.img.size
+        ix, iy = self._img_xy(e)
+        if 0 <= ix < w and 0 <= iy < h:
+            self.pixel_info.set(f"カーソル位置: X={int(ix)}  Y={int(iy)}")
+        else:
+            self.pixel_info.set("")
+
+    # ---------- 測定範囲を手で指定し直す ----------
+    def on_press(self, e):
+        if self.img is not None and self.cur is not None:
+            self.drag = self._img_xy(e)
+
+    def on_motion(self, e):
+        if not self.drag:
+            return
+        self.canvas.delete("drag")
+        self.canvas.create_rectangle(*self._c(*self.drag), e.x, e.y, outline=ROI_COLOR, width=2,
+                                     dash=(6, 3), tags="drag")
+
+    def on_release(self, e):
+        if not self.drag:
+            return
+        self.canvas.delete("drag")
+        (x0, y0), (x1, y1) = self.drag, self._img_xy(e)
+        self.drag = None
+        w, h = self.img.size
+        x0, x1 = sorted((min(max(x0, 0), w), min(max(x1, 0), w)))
+        y0, y1 = sorted((min(max(y0, 0), h), min(max(y1, 0), h)))
+        if x1 - x0 < 30 or y1 - y0 < 30:
+            return
+        roi = (int(x0), int(y0), int(x1 - x0), int(y1 - y0))
+        self.items[self.cur]["roi"] = roi
+        self.enqueue([self.cur])
+        self.show_result()
+
+    def reset_roi(self):
+        if self.cur in self.items:
+            self.items[self.cur]["roi"] = None
+            self.enqueue([self.cur])
+            self.show_result()
+
+    # ---------- 取り出し ----------
+    HEADER = ["画像", "左_mm", "右_mm", "左_px", "右_px", "10cm印_px", "px_per_mm", "mm_per_px",
+              "測定範囲_x", "測定範囲_y", "測定範囲_幅", "測定範囲_高さ", "範囲の決め方", "二値化しきい値", "備考", "フォルダ"]
+
+    def table(self, paths=None):
+        out = []
+        for p in paths or self.files:
+            it = self.items.get(p)
+            if not it or not it["data"]:
+                continue
+            d = it["data"]
+            sides = {row.get("side"): row for row in d["rows"]}
+            L, R = sides.get("左", {}), sides.get("右", {})
+            first = d["rows"][0]
+            notes = [f"{k}: 検出なし" for k, row in (("左", L), ("右", R)) if row.get("length_px", "") == ""]
+            if not d["mark"]:
+                notes.insert(0, "10cmの印が見つからない")
+            x, y, w, h = d["roi"]
+            out.append([p.name, L.get("length_mm", ""), R.get("length_mm", ""), L.get("length_px", ""),
+                        R.get("length_px", ""), first["mark_px"], first["px_per_mm"], first["mm_per_px"],
+                        x, y, w, h, "手動" if it["roi"] else d["roi_from"], first["threshold"],
+                        " / ".join(notes), str(p.parent)])
+        return out
+
+    def copy_results(self):
+        rows = self.table()
+        if not rows:
+            messagebox.showinfo(APP_NAME, "コピーできる計測結果がありません")
+            return
+        lines = (["\t".join(self.HEADER)] if self.copy_header.get() else [])
+        lines += ["\t".join(str(v) for v in r) for r in rows]
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines) + "\n")
+        self.root.update()
+        self.status.set(f"コピーしました: {len(rows)} 枚分{' + 見出し' if self.copy_header.get() else ''}"
+                        " (Excel にそのまま貼り付けられます)")
+
+    def save_results(self):
+        if self.saving:
+            return
+        done = [p for p in self.files if self.items[p]["data"]]
+        if not done:
+            messagebox.showinfo(APP_NAME, "保存できる計測結果がありません")
+            return
+        if self.n_done < self.n_total and not messagebox.askyesno(
+                APP_NAME, "まだ計測中の画像があります。計測済みの分だけ保存しますか?"):
+            return
+        out_dir = self.out_dir.get().strip()
+        if out_dir and not Path(out_dir).is_dir():
+            messagebox.showerror(APP_NAME, "出力先フォルダが存在しません")
+            return
+        if not (self.out_csv.get() or self.out_overlay.get()):
+            messagebox.showerror(APP_NAME, "出力形式を 1 つ以上選んでください")
+            return
+        try:
+            settings = self.collect_settings()
+        except ValueError:
+            messagebox.showerror(APP_NAME, "計測条件には数値を入力してください")
+            return
+        self.save_last()
+        items = [(p, self.items[p]["data"], bool(self.items[p]["roi"])) for p in done]
+        opts = {"csv": self.out_csv.get(), "overlay": self.out_overlay.get(),
+                "table": self.table(done), "settings": settings}
+        self.saving = True
+        self.btn_save.configure(state="disabled")
+        self.jobs.put(("save", self.gen, items, out_dir, opts))
+
+    def _write_outputs(self, items, out_dir, opts, gen):
+        written = []
+        try:
+            if opts["csv"]:
+                base = Path(out_dir) if out_dir else items[0][0].parent
+                stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                csv_path = base / f"根の長さ_{stamp}.csv"
+                with csv_path.open("w", newline="", encoding="utf-8-sig") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(self.HEADER)
+                    w.writerows(opts["table"])
+                written.append(str(csv_path))
+                js = csv_path.with_name(csv_path.stem + "_設定.json")
+                js.write_text(json.dumps(dict(opts["settings"], images=[str(p) for p, _, _ in items]),
+                                         ensure_ascii=False, indent=2), encoding="utf-8")
+            if opts["overlay"]:
+                for i, (p, d, manual) in enumerate(items):
+                    if gen != self.gen:
+                        break
+                    self.q.put(("saveprog", gen, i, len(items), p.name))
+                    out = (Path(out_dir) if out_dir else p.parent) / f"{p.stem}_check.png"
+                    render_check(p, d).save(out)
+                    written.append(str(out))
+        except PermissionError as e:
+            raise PermissionError(f"{Path(e.filename or 'ファイル').name} に書き込めません "
+                                  "(Excel などで開いている場合は閉じてください)")
+        return written
+
+    def on_close(self):
+        if self.n_done < self.n_total and not messagebox.askyesno(APP_NAME, "計測中です。中止して終了しますか?"):
+            return
+        self.gen += 1
+        self.save_last()
+        self.root.destroy()
+
+
+def render_check(path: Path, d: dict) -> Image.Image:
+    """確認画像: 元画像を暗くして、測った根・測定範囲・10 cm の印を描く。"""
+    img = Image.fromarray(np.asarray(rl.load_image(path))).convert("RGB")
+    img = Image.eval(img, lambda v: int(v * 0.6))
+    W = img.size[0]
+    lw = max(2, W // 500)
+    g = ImageDraw.Draw(img)
+    font, jp = load_font(max(18, W // 60))
+    x, y, w, h = d["roi"]
+    g.rectangle([x, y, x + w, y + h], outline=ROI_COLOR, width=lw)
+    sx = int(d["split"])
+    for yy in range(y, y + h, 16):
+        g.line([sx, yy, sx, min(yy + 8, y + h)], fill=ROI_COLOR, width=lw)
+    for cand in d["cands"]:
+        if not any(cand is p for p in d["picked"]) and len(cand["path"]) > 1:
+            g.line([(c, r) for r, c in cand["path"][::2]], fill=CAND_COLOR, width=1)
+    rows = {row.get("side"): row for row in d["rows"]}
+    for p in d["picked"]:
+        g.line([(c, r) for r, c in p["path"][::2]] + [(p["tip"][1], p["tip"][0])], fill="#3cff6e",
+               width=lw + 2, joint="curve")
+        row = rows[p["side"]]
+        name = p["side"] if jp else {"左": "L", "右": "R"}[p["side"]]
+        txt = f"{name} {row['length_mm']:.1f} mm" if row["length_mm"] != "" else f"{name} {row['length_px']:.0f} px"
+        g.text((p["tip"][1] + 10, p["tip"][0] + 10), txt, fill="#3cff6e", font=font,
+               stroke_width=3, stroke_fill="#000000")
+    if d["mark"]:
+        (y1, x1), (y2, _) = d["mark"]["top"], d["mark"]["bottom"]
+        g.line([x1 - 35, y1, x1 - 35, y2], fill=MARK_COLOR, width=lw + 1)
+        for yy in (y1, y2):
+            g.line([x1 - 60, yy, x1 + 20, yy], fill=MARK_COLOR, width=lw)
+        g.multiline_text((x1 + 25, (y1 + y2) / 2), f"10 cm\n{d['mark']['length_px']:.0f} px", fill=MARK_COLOR,
+                         font=font, stroke_width=3, stroke_fill="#000000")
+    return img
+
+
+def main():
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    root.report_callback_exception = lambda *exc: messagebox.showerror(
+        APP_NAME, "".join(traceback.format_exception(*exc))[-1500:])
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
