@@ -68,7 +68,7 @@ tfoot td{font-weight:700;border-bottom:0}
   <div class="work">
     <div class="tools" role="toolbar" aria-label="操作モード">
       <button id="fit" title="F">全体表示</button>
-      <span class="info" style="margin-left:0">ドラッグで移動・ホイールで拡大</span>
+      <span class="info" style="margin-left:0">ドラッグで移動・ホイールで拡大・線をクリックで採用／除外</span>
       <span class="info" id="zoom"></span>
     </div>
     <div class="stage" id="stage">
@@ -96,6 +96,10 @@ tfoot td{font-weight:700;border-bottom:0}
       <div class="big" id="autoLen"><small>画像を読み込むと、ここに左右の長さが出ます</small></div>
       <p class="note" id="scaleTxt"></p>
       <p class="note" id="autoInfo"></p>
+      <p class="note"><b>線をクリック</b>：緑なら除外して次の候補に、橙なら採用します。</p>
+      <div class="row"><button id="undoPick">選び直しを取り消す</button></div>
+      <div class="row"><button id="memSet" class="go">根元の位置を記憶</button><button id="memClr">記憶を消す</button></div>
+      <p class="note" id="memTxt"></p>
     </section>
     <section>
       <h2>結果一覧</h2>
@@ -108,9 +112,10 @@ tfoot td{font-weight:700;border-bottom:0}
       <details id="adv"><summary style="cursor:pointer;font-weight:700">うまく測れないとき（調整・手動）</summary>
       <p class="note">緑線が根をなぞっていない、水色の線が 10 cm の印に重なっていない、黄色の枠が水槽の内側からずれている、といったときに使います。</p>
       <h3>手動で直す</h3>
-      <div class="row"><button data-mode="roi" aria-pressed="false">測定範囲を囲み直す</button><button data-mode="calib" aria-pressed="false">10 cm の線を指定</button></div>
+      <div class="row"><button data-mode="roi" aria-pressed="false">測定範囲（黄色の枠）を直す</button><button data-mode="calib" aria-pressed="false">10 cm の線を指定</button></div>
       <div class="row"><button data-mode="trace" aria-pressed="false">根を手でなぞる</button><button data-mode="pan" aria-pressed="true">移動に戻す</button><button id="autoroi">範囲を自動に戻す</button></div>
       <div class="row" id="calibBox" hidden><label for="calmm">線の長さ</label><input type="number" id="calmm" value="100" step="0.1" min="0"><label>mm</label><button class="go" id="calset">設定</button></div>
+      <p class="note">枠を直す：辺・角をドラッグで伸び縮み、内側をドラッグで移動、外側からドラッグで囲み直し。</p>
       <p class="note">なぞる：根元から先端へクリック、ダブルクリックか <kbd>Enter</kbd> で確定、<kbd>Backspace</kbd> で 1 点戻す、<kbd>Esc</kbd> で中止。</p>
       <div class="big" id="curLen" style="font-size:20px">0 <small>mm</small></div>
       <h3>スケール</h3>
@@ -138,7 +143,7 @@ const cv=$('cv'),ctx=cv.getContext('2d'),stage=$('stage');
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const store={get(k,d){try{const v=localStorage.getItem('rootlen:'+k);return v?JSON.parse(v):d}catch{return d}},set(k,v){try{localStorage.setItem('rootlen:'+k,JSON.stringify(v))}catch{}}};
 const S={imgs:new Map(),name:'',img:null,W:0,H:0,gray:null,v:{s:1,x:0,y:0},mode:'pan',pxmm:0,scales:new Map(),rois:new Map(),queue:[],busy:false,
-  cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),sel:null,mouse:null,space:false,nextId:1};
+  cur:[],calib:[],roi:null,auto:null,ovc:null,rows:store.get('rows',[]),choice:new Map(),mem:store.get('mem',{}),sel:null,mouse:null,space:false,nextId:1};
 S.nextId=S.rows.reduce((m,r)=>Math.max(m,r.id+1),1);
 const save=()=>store.set('rows',S.rows);
 const fmt=(v,d=2)=>v!=null&&Number.isFinite(v)?v.toFixed(d):'';
@@ -174,8 +179,11 @@ function autoMeasure(){
 function loadFiles(files){
   for(const f of files){if(!f.type.startsWith('image/')&&!/\.(tiff?|bmp)$/i.test(f.name))continue;
     const url=URL.createObjectURL(f),im=new Image();
-    im.onload=()=>addImage(uniq(f.name),im);im.onerror=()=>say(f.name+' は読み込めませんでした（TIFF は PNG/JPEG に変換してください）');im.src=url}
+    im.onload=()=>addImage(uniq(f.name),shrink(im));im.onerror=()=>say(f.name+' は読み込めませんでした（TIFF は PNG/JPEG に変換してください）');im.src=url}
 }
+/* 幅 2000 px を超える画像は縮小して扱う（画素数に関係なく同じ条件で測れ、速い） */
+const shrink=im=>{const W=im.naturalWidth;if(W<=2000)return im;const k=2000/W,c=document.createElement('canvas');
+  c.width=2000;c.height=Math.round(im.naturalHeight*k);const g=c.getContext('2d');g.imageSmoothingQuality='high';g.drawImage(im,0,0,c.width,c.height);return c};
 const uniq=n=>{let k=n,i=2;while(S.imgs.has(k))k=n+' ('+i+++')';return k};
 $('file').onchange=e=>loadFiles(e.target.files);$('file2').onchange=e=>loadFiles(e.target.files);
 $('imgsel').onchange=e=>show(e.target.value);
@@ -215,7 +223,13 @@ function draw(){
   ctx.drawImage(S.img,S.v.x,S.v.y,S.W*S.v.s,S.H*S.v.s);
   const A=S.auto,ov=$('showov').checked;
   if(S.ovc&&ov){const[ox,oy,ow,oh]=S.ovo,[a,b]=toScr(ox,oy);ctx.drawImage(S.ovc,a,b,ow*S.v.s,oh*S.v.s)}
-  if(A&&ov){for(const ch of A.chains)line(ch,'#ff5a3c',1.4);for(const p of A.picked)if(p.pts){line(p.pts,'#000a',6);line(p.pts,'#7dff86',3)}}
+  if(A&&ov){for(const ch of A.chains)line(ch,'#ff5a3c',1.4);
+    const ex=(S.choice.get(S.name)||{excl:new Set()}).excl;
+    for(const c of A.lines||[]){if(A.picked.some(p=>p.line===c))continue;if(ex.has(c.key))line(c.pts,'#ff3030',2.5,[5,4]);else line(c.pts,'#ff9a3c',2)}
+    for(const p of A.picked)if(p.pts){line(p.pts,'#000a',6);line(p.pts,'#7dff86',3)}}
+  if(A&&A.mode!=='total'){const[bx,by,bw,bh]=A.box;for(const s in S.mem){const[mx,my]=toScr(bx+S.mem[s][0]*bw,by+S.mem[s][1]*bh),R=.08*bw*S.v.s;
+    ctx.strokeStyle='#ffffffcc';ctx.setLineDash([4,4]);ctx.lineWidth=1.5;ctx.beginPath();ctx.arc(mx,my,R,0,7);ctx.stroke();ctx.setLineDash([]);
+    ctx.fillStyle='#fff';ctx.font='12px sans-serif';ctx.fillText(s+'の根元',mx-20,my-R-4)}}
   if(A&&A.mode==='longest'){const[a,b]=toScr(A.split,A.box[1]);ctx.strokeStyle='#ffd24a99';ctx.setLineDash([3,6]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(a,b);ctx.lineTo(a,b+A.box[3]*S.v.s);ctx.stroke();ctx.setLineDash([])}
   if(S.roi){const[a,b]=toScr(S.roi[0],S.roi[1]);ctx.strokeStyle='#ffd24a';ctx.setLineDash([6,4]);ctx.lineWidth=1.5;ctx.strokeRect(a,b,S.roi[2]*S.v.s,S.roi[3]*S.v.s);ctx.setLineDash([])}
   ctx.font='600 12px "Noto Sans JP",sans-serif';
@@ -241,19 +255,28 @@ cv.addEventListener('contextmenu',e=>e.preventDefault());
 cv.addEventListener('pointerdown',e=>{
   if(!S.img)return;cv.setPointerCapture(e.pointerId);
   const pan=e.button===1||e.button===2||S.space||S.mode==='pan';
-  drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,roi:!pan&&S.mode==='roi'?toImg(e.offsetX,e.offsetY):null};
+  drag={x:e.offsetX,y:e.offsetY,vx:S.v.x,vy:S.v.y,pan,moved:false,btn:e.button,roi:!pan&&S.mode==='roi'?toImg(e.offsetX,e.offsetY):null,
+    rmode:!pan&&S.mode==='roi'?roiMode(e.offsetX,e.offsetY):null,roi0:S.roi?S.roi.slice():null};
 });
 cv.addEventListener('pointermove',e=>{
   if(!S.img)return;S.mouse=toImg(e.offsetX,e.offsetY);
   if(drag){const dx=e.offsetX-drag.x,dy=e.offsetY-drag.y;if(Math.hypot(dx,dy)>4)drag.moved=true;
     if(drag.pan){S.v.x=drag.vx+dx;S.v.y=drag.vy+dy;S.autoFit=false}
-    else if(drag.roi&&drag.moved){const[a,b]=drag.roi,[c,d]=S.mouse;S.roi=clampRoi([Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)])}}
+    else if(drag.roi&&drag.moved){const[a,b]=drag.roi,[c,d]=S.mouse,m=drag.rmode,r0=drag.roi0;
+      if(m==='new'||!r0)S.roi=clampRoi([Math.min(a,c),Math.min(b,d),Math.abs(c-a),Math.abs(d-b)]);
+      else{let[x0,y0,x1,y1]=[r0[0],r0[1],r0[0]+r0[2],r0[1]+r0[3]];const ddx=c-a,ddy=d-b;
+        if(m==='move'){const w=x1-x0,h=y1-y0;x0=Math.min(Math.max(0,x0+ddx),S.W-w);y0=Math.min(Math.max(0,y0+ddy),S.H-h);x1=x0+w;y1=y0+h}
+        else{if(m.includes('l'))x0+=ddx;if(m.includes('r'))x1+=ddx;if(m.includes('t'))y0+=ddy;if(m.includes('b'))y1+=ddy}
+        S.roi=clampRoi([Math.min(x0,x1),Math.min(y0,y1),Math.abs(x1-x0),Math.abs(y1-y0)])}}}
+  else if(S.mode==='roi'){const m=roiMode(e.offsetX,e.offsetY);cv.style.cursor=m==='move'?'move':m==='new'?'crosshair':(/[lr]/.test(m)&&/[tb]/.test(m)?(m==='lt'||m==='rb'?'nwse-resize':'nesw-resize'):/[lr]/.test(m)?'ew-resize':'ns-resize')}
+  else if(S.mode==='pan')cv.style.cursor=hitLine(e.offsetX,e.offsetY)?'pointer':'';
   if(S.mode==='trace'&&S.cur.length)updCur();
   else if(S.mode==='calib'&&S.calib.length===1)hud(fmt(Math.hypot(S.mouse[0]-S.calib[0][0],S.mouse[1]-S.calib[0][1]),1)+' px');
   draw();
 });
 cv.addEventListener('pointerup',e=>{
-  const d=drag;drag=null;if(!d||d.pan||!S.img)return;
+  const d=drag;drag=null;if(!d||!S.img)return;
+  if(d.pan){if(!d.moved&&d.btn===0&&S.mode==='pan')clickLine(e.offsetX,e.offsetY);return}
   if(d.roi){if(d.moved&&S.roi){S.rois.set(S.name,{roi:S.roi,src:'手動で指定'});setMode('pan');run()}return}
   if(d.moved)return;
   const p=toImg(e.offsetX,e.offsetY);
@@ -268,6 +291,12 @@ cv.addEventListener('dblclick',e=>{if(S.mode==='trace')finish()});
 cv.addEventListener('pointerleave',()=>{S.mouse=null;draw()});
 cv.addEventListener('wheel',e=>{if(!S.img)return;e.preventDefault();const k=Math.exp(-e.deltaY*.0015),s=Math.min(40,Math.max(.02,S.v.s*k));
   const[ix,iy]=toImg(e.offsetX,e.offsetY);S.autoFit=false;S.v.s=s;S.v.x=e.offsetX-ix*s;S.v.y=e.offsetY-iy*s;draw()},{passive:false});
+/* 黄色の枠のどこにカーソルがあるか：辺（l r t b の組）/ move（内側）/ new（外側） */
+function roiMode(sx,sy){if(!S.roi)return'new';const[a,b]=toScr(S.roi[0],S.roi[1]),[c,d]=toScr(S.roi[0]+S.roi[2],S.roi[1]+S.roi[3]),t=7;
+  const iy=sy>b-t&&sy<d+t,ix=sx>a-t&&sx<c+t;let m='';
+  if(iy&&Math.abs(sx-a)<=t)m+='l';else if(iy&&Math.abs(sx-c)<=t)m+='r';
+  if(ix&&Math.abs(sy-b)<=t)m+='t';else if(ix&&Math.abs(sy-d)<=t)m+='b';
+  return m||(sx>a&&sx<c&&sy>b&&sy<d?'move':'new')}
 const clampRoi=([x,y,w,h])=>{x=Math.max(0,Math.round(x));y=Math.max(0,Math.round(y));return[x,y,Math.min(S.W-x,Math.round(w)),Math.min(S.H-y,Math.round(h))]};
 
 function updCur(){
@@ -360,7 +389,9 @@ function detectTank(){
   for(let y=0;y<wh;y++)for(let x=0;x<ww;x++)win[y*ww+x]=lum((barEnd+y)*W+cx0+x);
   const e1=new Uint8Array(win.length),o1=new Uint8Array(win.length);pass(win,e1,wh,ww,ww,1,7,true);pass(e1,o1,wh,ww,ww,1,7,false);
   const hl=new Float64Array(wh);for(let y=0;y<wh;y++){let t=0;for(let x=0;x<ww;x++){const i=y*ww+x;t+=win[i]-o1[i]}hl[y]=t/ww}
-  const th1=Math.max(.1*255,5*med(hl));let last=-1;for(let y=0;y<wh;y++)if(hl[y]>th1)last=y;
+  const th1=Math.max(.1*255,5*med(hl)),gap=Math.max(3,Math.round(.006*H));let last=-1;
+  /* 縁の線のまとまりのうち一番上のもの（その下の水面の線まで下げると根元が切れる） */
+  for(let y=0;y<wh;y++)if(hl[y]>th1){if(last>=0&&y-last>gap)break;last=y}
   const top=barEnd+(last>=0?last+4:Math.round(.005*H));
   /* 左右：縦線の強さ */
   const b0=top+Math.round(.05*H),bh=Math.min(Math.round(.3*H),H-b0),band=new Uint8Array(W*bh);
@@ -431,6 +462,12 @@ function analyze(){
   /* 根よりずっと太い明るい塊（種を支えるスポンジなど）を取り除く */
   {const r=Math.max(3,Math.round(.004*S.W)),bin=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bin[i]=raw[i]>140?255:0;
    const blob=filt(filt(filt(bin,W,H,r,true),W,H,r,false),W,H,3,false);for(let i=0;i<b.length;i++)if(blob[i])b[i]=0}
+  /* 水面や縁の、横にまっすぐ伸びた明るい線を取り除く。線を横切っていた根は上下をつなぎ直す */
+  {const L=Math.max(25,Math.round(.06*S.W)),r=L>>1,bb=new Uint8Array(b.length);for(let i=0;i<b.length;i++)bb[i]=b[i]*255;
+   const t1=new Uint8Array(b.length),hz=new Uint8Array(b.length);pass(bb,t1,W,H,1,W,r,true);pass(t1,hz,W,H,1,W,r,false);
+   const cut=filt(hz,W,H,2,false);for(let i=0;i<b.length;i++)if(cut[i]&&b[i]){b[i]=0;bb[i]=0}else if(!b[i])cut[i]=0;
+   const t2=new Uint8Array(b.length),cl=new Uint8Array(b.length);pass(bb,t2,H,W,W,1,10,false);pass(t2,cl,H,W,W,1,10,true);
+   for(let i=0;i<b.length;i++)if(cut[i]&&cl[i])b[i]=1}
   /* 小さな塊と、測定範囲の左右の端に触れる物（水槽の側面など）を除去 */
   const lab=new Uint8Array(W*H),q=new Int32Array(W*H);
   for(let i=0;i<b.length;i++){if(!b[i]||lab[i])continue;let qh=0,qt=0,edge=false;q[qt++]=i;lab[i]=1;
@@ -443,18 +480,52 @@ function analyze(){
   const lens=chains.map(c=>plen(samp(c)));
   const split=x0+W/2,picked=[];let total=0;
   if(mode==='total')total=lens.reduce((a,b)=>a+b,0);
-  else{
+  let lines=[],sel=null;
+  if(mode!=='total'){
     const minpx=S.pxmm>0?(+$('minmm').value||0)*S.pxmm:60,band=(+$('band').value||0)>0?y0+H*(+$('band').value)/100:Infinity;
-    const cands=longest(chains,lens).filter(c=>c.len>=minpx&&c.base[1]<=band);
-    for(const side of['左','右']){const mine=cands.filter(c=>side==='左'?c.base[0]<split:c.base[0]>=split);
-      const best=mine.reduce((m,c)=>!m||c.len>m.len?c:m,null);
-      picked.push(best?{side,len:best.len,pts:samp(best.path)}:{side,len:null,pts:null})}
+    lines=longest(chains,lens).map(c=>{const pts=samp(c.path);return{len:c.len,base:c.base,depth:c.depth,pts,key:pts[0].map(Math.round)+'/'+pts[pts.length-1].map(Math.round)}})
+      .filter(c=>c.len>=Math.max(15,.3*minpx));
+    sel={minpx,band};
   }
-  S.auto={mode,total,picked,thr,chains:chains.map(samp),split,box:[x0,y0,W,H],roi:!!S.roi};
+  S.auto={mode,total,picked,thr,chains:chains.map(samp),split,box:[x0,y0,W,H],roi:!!S.roi,lines,sel};
+  if(mode!=='total')choose(false);
   const oc=document.createElement('canvas');oc.width=W;oc.height=H;const og=oc.getContext('2d'),id=og.createImageData(W,H);
   for(let i=0;i<mask.length;i++)if(mask[i]){const j=i*4;id.data[j]=95;id.data[j+1]=208;id.data[j+2]=104;id.data[j+3]=80}
   og.putImageData(id,0,0);S.ovc=oc;S.ovo=[x0,y0,W,H];commitRows();showAuto();draw();
 }
+/* 左右の根を選ぶ。記憶した根元があればその近くから始まる根だけ。クリックでの採用・除外を反映する */
+function choose(redraw=true){const a=S.auto;if(!a||a.mode==='total')return;
+  const ch=S.choice.get(S.name)||{force:{},excl:new Set()},[bx,by,bw,bh]=a.box;
+  const ok=c=>c.len>=a.sel.minpx&&c.depth>=.25*c.len&&!ch.excl.has(c.key);
+  const longestOf=cs=>cs.reduce((m,c)=>!m||c.len>m.len?c:m,null);
+  a.picked=['左','右'].map(side=>{let best=null,note='',manual=false;
+    if(ch.force[side]){best=a.lines.find(c=>c.key===ch.force[side])||null;manual=!!best}
+    if(!best){const m=S.mem[side];
+      if(m){const mx=bx+m[0]*bw,my=by+m[1]*bh,R=.08*bw;best=longestOf(a.lines.filter(c=>ok(c)&&Math.hypot(c.base[0]-mx,c.base[1]-my)<=R));
+        if(!best)note='記憶した根元の近くに根がない'}
+      else best=longestOf(a.lines.filter(c=>ok(c)&&(side==='左'?c.base[0]<a.split:c.base[0]>=a.split)&&c.base[1]<=a.sel.band))}
+    return best?{side,len:best.len,pts:best.pts,line:best,manual}:{side,len:null,pts:null,note}});
+  if(redraw){commitRows();showAuto();draw()}
+}
+function hitLine(sx,sy){const a=S.auto;if(!a||!a.lines)return null;const[ix,iy]=toImg(sx,sy),tol=8/S.v.s+3;let best=null,bd=tol;
+  for(const c of a.lines)for(let k=0;k<c.pts.length;k++){const[x,y]=c.pts[k],nx=c.pts[Math.min(k+1,c.pts.length-1)];
+    const dx=nx[0]-x,dy=nx[1]-y,l2=dx*dx+dy*dy,t=l2?Math.max(0,Math.min(1,((ix-x)*dx+(iy-y)*dy)/l2)):0,d=Math.hypot(ix-x-t*dx,iy-y-t*dy);if(d<bd){bd=d;best=c}}
+  return best}
+function clickLine(sx,sy){const c=hitLine(sx,sy);if(!c)return false;
+  if(!S.choice.has(S.name))S.choice.set(S.name,{force:{},excl:new Set()});const ch=S.choice.get(S.name);
+  const pk=S.auto.picked.find(p=>p.line===c);
+  if(pk){ch.excl.add(c.key);delete ch.force[pk.side];say(pk.side+'の線を除外しました')}
+  else{const side=c.base[0]<S.auto.split?'左':'右';ch.excl.delete(c.key);ch.force[side]=c.key;say('この線を「'+side+'」の根にしました')}
+  choose();return true}
+$('undoPick').onclick=()=>{S.choice.delete(S.name);choose()};
+function showMem(){const m=S.mem,k=Object.keys(m).sort();
+  $('memTxt').textContent=k.length?'根元の記憶：'+k.map(s=>`${s}（横 ${Math.round(m[s][0]*100)}%・縦 ${Math.round(m[s][1]*100)}%）`).join('　')+'。白い点線の円の近くから始まる根だけを測ります'
+    :'根元の記憶：なし（左右それぞれ範囲の上の方から自動で探します）'}
+function remeasureAll(){for(const n of S.imgs.keys())if(n!==S.name&&!S.queue.includes(n))S.queue.push(n);if(S.name&&!S.queue.includes(S.name))S.queue.push(S.name);drain()}
+$('memSet').onclick=()=>{const a=S.auto;if(!a||!a.picked||!a.picked.some(p=>p.line)){say('この画像には測った根（緑の線）がありません');return}
+  const[bx,by,bw,bh]=a.box;for(const p of a.picked)if(p.line)S.mem[p.side]=[+((p.line.base[0]-bx)/bw).toFixed(4),+((p.line.base[1]-by)/bh).toFixed(4)];
+  store.set('mem',S.mem);showMem();say('根元の位置を記憶しました。全画像を測り直します');remeasureAll()};
+$('memClr').onclick=()=>{S.mem={};store.set('mem',S.mem);showMem();say('根元の記憶を消しました。全画像を測り直します');remeasureAll()};
 /* 塊ごとに「根元（最も上の点）から最も遠い先端まで」の経路＝最も長い根を求める。側根やヒゲは無視される */
 function longest(chains,lens){
   const adj=new Map(),add=(a,b,L,k)=>{if(!adj.has(a))adj.set(a,[]);adj.get(a).push([b,L,k])};
@@ -472,14 +543,15 @@ function longest(chains,lens){
     while(v!==top){const[u,k]=B.prev.get(v),c=chains[k];segs.push(c[0]===u?c:c.slice().reverse());v=u}
     const path=segs.reverse().flat();
     if(path.length<2)continue;
-    out.push({len:B.d.get(B.far),path,base:[top%bw+x0,(top/bw|0)+y0]})}
+    let ymax=0;for(const i of path){const y=i/bw|0;if(y>ymax)ymax=y}
+    out.push({len:B.d.get(B.far),path,base:[top%bw+x0,(top/bw|0)+y0],depth:ymax-(top/bw|0)})}
   return out;
 }
 function showAuto(){const a=S.auto;if(!a)return;
   const v=px=>px==null?'<span class="warn" style="font-size:18px">検出なし</span>':S.pxmm>0?fmt(mm(px))+' <small>mm</small>':fmt(px,0)+' <small>px</small>';
-  $('autoLen').innerHTML=a.mode==='total'?'総延長 '+v(a.total):a.picked.map(p=>`<small>${p.side}</small> ${v(p.len)}`).join('<br>');
+  $('autoLen').innerHTML=a.mode==='total'?'総延長 '+v(a.total):a.picked.map(p=>`<small>${p.side}</small> ${v(p.len)}${p.manual?' <small>（クリックで選択）</small>':''}${p.note?` <small class="warn">${p.note}</small>`:''}`).join('<br>');
   const rs=S.rois.get(S.name);
-  $('autoInfo').textContent=`測定範囲：${rs?rs.src:'画像全体'}（黄色の枠）・しきい値 ${a.thr}。${a.mode==='total'?'赤線が測った中心線です。':'緑線が採用した根、赤線はそれ以外に抽出されたもの（水滴など）です。'}`}
+  $('autoInfo').textContent=`測定範囲：${rs?rs.src:'画像全体'}（黄色の枠）・しきい値 ${a.thr}。${a.mode==='total'?'赤線が測った中心線です。':'緑線が採用した根、橙線は他の候補（クリックで採用）、赤線はそれ以外に抽出されたもの（水滴など）です。'}`}
 /* 測定結果を結果一覧へ（同じ画像の自動測定の行は置き換え） */
 function commitRows(){const a=S.auto;if(!a)return;
   S.rows=S.rows.filter(r=>!(r.img===S.name&&r.kind==='自動'));const src=(S.scales.get(S.name)||{}).src||'';
@@ -539,7 +611,7 @@ $('copyCsv').onclick=()=>copy(table(','),'CSV をコピーしました');
 $('clear').onclick=e=>{const b=e.target;if(b.dataset.arm){S.rows=[];save();renderRows();draw();b.textContent='全削除';delete b.dataset.arm;return}
   b.dataset.arm=1;b.textContent='もう一度押すと削除';setTimeout(()=>{b.textContent='全削除';delete b.dataset.arm},3000)};
 
-showScale();renderRows();updCur();setMode('pan');
+showScale();renderRows();updCur();setMode('pan');showMem();
 }
 </script>
 </body>
