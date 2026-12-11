@@ -222,43 +222,57 @@ def find_scale_mark(rgb: np.ndarray, mark_mm: float) -> dict | None:
 
 
 def detect_tank(gray: np.ndarray) -> tuple[int, int, int, int] | None:
-    """水槽の内側（測定範囲）を自動で探す。
+    """水槽の内側（測定範囲）を自動で探す。枠はガラスと縁のすぐ内側に合わせる。
 
-    上: 黒い画用紙と水槽の間にある白いバー（明るい横帯）の下端
-    下: バーより下で最初に明るくなる行（水槽の底・机）
-    左右: 細く明るい縦線（ガラスの縁）が強く出る列の内側
+    上: 白いバーの下にある、水面・水槽の縁の明るい横線のすぐ下
+    左右: 細く明るい縦線（ガラス）が強く出る列のすぐ内側
+    下: 水槽の内側だけで見て、急に明るくなる行（水槽の底）のすぐ上
     """
     from scipy import ndimage as ndi
 
     H, W = gray.shape
-    rm = ndi.uniform_filter1d(gray.mean(1), 9)
+    rm = ndi.uniform_filter1d(gray.mean(1), 5)
     bright = rm > 0.7
     runs, y = [], 0
-    while y < H:  # 明るい行のまとまり
+    while y < H:  # 明るい行のまとまり（上の壁・白いバー・机）
         if bright[y]:
             y0 = y
             while y < H and bright[y]:
                 y += 1
             runs.append((y0, y))
         y += 1
-    bars = [r for r in runs if r[0] > 0.02 * H and r[1] < 0.98 * H and r[1] - r[0] >= 10]
+    bars = [r for r in runs if r[0] > 0.02 * H and r[1] < 0.9 * H and r[1] - r[0] >= 10]
     if not bars:
         return None
-    top = bars[0][1] + int(0.015 * H)
-    below = np.where(rm[top:] > 0.6)[0]
-    bottom = top + (int(below[0]) if len(below) else H - top) - int(0.01 * H)
-    if bottom - top < 0.1 * H:
-        return None
-    band = gray[top + (bottom - top) // 10: bottom - (bottom - top) // 10]
-    ct = (band - ndi.grey_opening(band, size=(1, 41))).mean(0)  # 細い縦線の強さ
-    thr = max(0.08, 5 * float(np.median(ct)))
+    bar_end = bars[0][1]
+
+    # 上: バー直下の水面・縁の横線（横に長い明るい線）の下端
+    cx0, cx1 = int(0.15 * W), int(0.6 * W)
+    win = gray[bar_end:bar_end + int(0.04 * H), cx0:cx1]
+    hl = (win - ndi.grey_opening(win, size=(15, 1))).mean(1)
+    rows = np.where(hl > max(0.1, 5 * float(np.median(hl))))[0]
+    top = bar_end + (int(rows.max()) + 4 if len(rows) else int(0.005 * H))
+
+    # 左右: 縦線の強さ
+    band = gray[top + int(0.05 * H): top + int(0.35 * H)]
+    ct = (band - ndi.grey_opening(band, size=(1, 41))).mean(0)
+    thr = max(0.1, 5 * float(np.median(ct)))
     strong = np.where(ct > thr)[0]
     lw = strong[strong < W / 3]
     rw = strong[strong > W / 2]
-    margin = int(0.02 * W)
-    left = int(lw.max()) + margin if len(lw) else 0
-    right = int(rw.min()) - margin if len(rw) else W
+    inset = max(3, int(0.006 * W))
+    left = int(lw.max()) + inset if len(lw) else 0
+    right = int(rw.min()) - inset if len(rw) else W
     if right - left < 0.2 * W:
+        return None
+
+    # 下: 水槽の内側の列だけで見た明るさが急に上がる行
+    inner = ndi.uniform_filter1d(gray[:, left:right].mean(1), 5)
+    start = top + int(0.1 * H)
+    base = float(np.median(inner[top:start]))
+    up = np.where(inner[start:] > max(0.65, base + 0.2))[0]
+    bottom = (start + int(up[0]) if len(up) else H) - max(3, int(0.004 * H))
+    if bottom - top < 0.1 * H:
         return None
     return left, top, right - left, bottom - top
 
@@ -280,6 +294,7 @@ def analyze(path: Path, args) -> dict:
     x, y = max(0, x), max(0, y)
     w, h = min(w, W - x), min(h, H - y)
     sub = work[y:y + h, x:x + w]
+    raw = sub
     if args.background > 0:  # 映り込みなどゆっくり変わる明るさを差し引き、細く明るいものだけ残す
         sub = morphology.white_tophat(sub, morphology.disk(args.background))
 
@@ -287,7 +302,12 @@ def analyze(path: Path, args) -> dict:
         thr = float(filters.threshold_otsu(sub))
     else:
         thr = float(args.threshold) / 255.0
-    m = remove_small(sub > thr, args.min_size)
+    m = sub > thr
+    if args.blob > 0:  # 根よりずっと太い明るい塊（種を支えるスポンジなど）を取り除く
+        r = max(3, int(args.blob * W))
+        blob = morphology.opening(raw > 0.55, morphology.disk(r))
+        m &= ~morphology.dilation(blob, morphology.disk(3)).astype(bool)
+    m = remove_small(m, args.min_size)
     if args.close > 0:
         m = morphology.closing(m, morphology.disk(args.close)).astype(bool)
     if roi and not args.keep_edge:  # 範囲の左右の端に触れる物（水槽の側面など）を除外
@@ -406,6 +426,8 @@ def main(argv=None) -> int:
     ap.add_argument("--threshold", default="otsu", help="二値化しきい値 0-255、または otsu（既定）")
     ap.add_argument("--background", type=int, default=15,
                     help="背景ムラ除去の半径(px)。根の太さの倍程度。映り込み対策。0で無効")
+    ap.add_argument("--blob", type=float, default=0.004,
+                    help="この太さ(画像の幅に対する割合、半径)を超える明るい塊（スポンジなど）を除外。0で無効")
     ap.add_argument("--invert", action="store_true", help="明るい背景に暗い根の場合に指定")
     ap.add_argument("--blur", type=float, default=1.0, help="ガウスぼかしの sigma。0で無効")
     ap.add_argument("--min-size", type=int, default=80, help="これより小さい塊(px)はゴミとして除去")

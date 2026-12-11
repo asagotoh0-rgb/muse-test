@@ -344,25 +344,38 @@ try{$('markmm').value=store.get('markmm',100)}catch{}
 $('markmm').onchange=e=>{store.set('markmm',+e.target.value);if(S.mark){markCalib(false);run()}};
 $('autoroi').onclick=()=>{if(!S.img)return;S.rois.delete(S.name);const r=detectTank();S.roi=r;S.rois.set(S.name,{roi:r,src:r?'自動検出':'画像全体（水槽が見つからない）'});run()};
 
-/* 水槽の内側（測定範囲）を自動で探す。
-   上：黒い画用紙と水槽の間の白いバーの下端／下：バーより下で最初に明るくなる行（底・机）／左右：細く明るい縦線（ガラスの縁）の内側 */
+/* 水槽の内側（測定範囲）を自動で探す。枠はガラスと縁のすぐ内側に合わせる。
+   上：白いバーの下にある水面・縁の明るい横線のすぐ下／左右：細く明るい縦線（ガラス）のすぐ内側／下：水槽の内側だけで見て急に明るくなる行（底）のすぐ上 */
 function detectTank(){
   const{W,H}=S,d=rgbaOf(),lum=i=>.299*d[4*i]+.587*d[4*i+1]+.114*d[4*i+2];
+  const med=a=>{const t=Array.from(a).sort((x,y)=>x-y);return t[t.length>>1]};
+  const smooth=(a,k)=>{const o=new Float64Array(a.length);for(let y=0;y<a.length;y++){let t=0,c=0;for(let j=-k;j<=k;j++){const q=y+j;if(q>=0&&q<a.length){t+=a[q];c++}}o[y]=t/c}return o};
   const rm0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=0;x<W;x+=2){t+=lum(y*W+x);c++}rm0[y]=t/c}
-  const rm=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let k=-4;k<=4;k++){const j=y+k;if(j>=0&&j<H){t+=rm0[j];c++}}rm[y]=t/c}
+  const rm=smooth(rm0,2);
   const runs=[];for(let y=0;y<H;){if(rm[y]>178.5){const y0=y;while(y<H&&rm[y]>178.5)y++;runs.push([y0,y])}else y++}
-  const bars=runs.filter(([a,b])=>a>.02*H&&b<.98*H&&b-a>=10);if(!bars.length)return null;
-  const top=bars[0][1]+Math.round(.015*H);let k=top;while(k<H&&rm[k]<=153)k++;const bottom=k-Math.round(.01*H);
-  if(bottom-top<.1*H)return null;
-  const b0=top+((bottom-top)/10|0),bh=(bottom-((bottom-top)/10|0))-b0,band=new Uint8Array(W*bh);
+  const bars=runs.filter(([a,b])=>a>.02*H&&b<.9*H&&b-a>=10);if(!bars.length)return null;
+  const barEnd=bars[0][1];
+  /* 上：バー直下の横線の下端 */
+  const cx0=Math.round(.15*W),ww=Math.round(.6*W)-cx0,wh=Math.min(Math.round(.04*H),H-barEnd),win=new Uint8Array(ww*wh);
+  for(let y=0;y<wh;y++)for(let x=0;x<ww;x++)win[y*ww+x]=lum((barEnd+y)*W+cx0+x);
+  const e1=new Uint8Array(win.length),o1=new Uint8Array(win.length);pass(win,e1,wh,ww,ww,1,7,true);pass(e1,o1,wh,ww,ww,1,7,false);
+  const hl=new Float64Array(wh);for(let y=0;y<wh;y++){let t=0;for(let x=0;x<ww;x++){const i=y*ww+x;t+=win[i]-o1[i]}hl[y]=t/ww}
+  const th1=Math.max(.1*255,5*med(hl));let last=-1;for(let y=0;y<wh;y++)if(hl[y]>th1)last=y;
+  const top=barEnd+(last>=0?last+4:Math.round(.005*H));
+  /* 左右：縦線の強さ */
+  const b0=top+Math.round(.05*H),bh=Math.min(Math.round(.3*H),H-b0),band=new Uint8Array(W*bh);
   for(let y=0;y<bh;y++)for(let x=0;x<W;x++)band[y*W+x]=lum((b0+y)*W+x);
   const e=new Uint8Array(band.length),o=new Uint8Array(band.length);pass(band,e,W,bh,1,W,20,true);pass(e,o,W,bh,1,W,20,false);
   const ct=new Float64Array(W);for(let y=0;y<bh;y++)for(let x=0;x<W;x++){const i=y*W+x;ct[x]+=band[i]-o[i]}
   for(let x=0;x<W;x++)ct[x]/=bh;
-  const med=[...ct].sort((a,b)=>a-b)[W>>1],thr=Math.max(.08*255,5*med);
-  let lw=-1,rw=-1;for(let x=0;x<W/3;x++)if(ct[x]>thr)lw=x;for(let x=W-1;x>W/2;x--)if(ct[x]>thr)rw=x;
-  const mg=Math.round(.02*W),left=lw>=0?lw+mg:0,right=rw>=0?rw-mg:W;
-  if(right-left<.2*W)return null;return[left,top,right-left,bottom-top];
+  const th2=Math.max(.1*255,5*med(ct));let lw=-1,rw=-1;for(let x=0;x<W/3;x++)if(ct[x]>th2)lw=x;for(let x=W-1;x>W/2;x--)if(ct[x]>th2)rw=x;
+  const inset=Math.max(3,Math.round(.006*W)),left=lw>=0?lw+inset:0,right=rw>=0?rw-inset:W;
+  if(right-left<.2*W)return null;
+  /* 下：内側の列だけの明るさ */
+  const in0=new Float64Array(H);for(let y=0;y<H;y++){let t=0,c=0;for(let x=left;x<right;x+=2){t+=lum(y*W+x);c++}in0[y]=t/c}
+  const inner=smooth(in0,2),start=top+Math.round(.1*H),base=med(inner.subarray(top,start)),lim=Math.max(.65*255,base+.2*255);
+  let k=start;while(k<H&&inner[k]<=lim)k++;const bottom=k-Math.max(3,Math.round(.004*H));
+  if(bottom-top<.1*H)return null;return[left,top,right-left,bottom-top];
 }
 
 /* ---------- 自動測定 ---------- */
@@ -397,10 +410,10 @@ function filt(a,W,H,r,isMin){const t=new Uint8Array(a.length),o=new Uint8Array(a
 function prep(){
   const g=grayOf(),[x0,y0,w,h]=roiBox(),sub=new Uint8Array(w*h);
   for(let y=0;y<h;y++)sub.set(g.subarray((y0+y)*S.W+x0,(y0+y)*S.W+x0+w),y*w);
-  if(!$('bg').checked)return{sub,x0,y0,w,h};
+  const raw=sub.slice();if(!$('bg').checked)return{sub,raw,x0,y0,w,h};
   const r=Math.max(2,+$('bgr').value||15),open=filt(filt(sub,w,h,r,true),w,h,r,false);
   for(let i=0;i<sub.length;i++)sub[i]=sub[i]-open[i];
-  return{sub,x0,y0,w,h};
+  return{sub,raw,x0,y0,w,h};
 }
 function otsuOf(a){const hist=new Float64Array(256);for(const v of a)hist[v]++;
   let tot=a.length,sum=0;for(let i=0;i<256;i++)sum+=i*hist[i];let sB=0,wB=0,best=0,t=40;
@@ -410,11 +423,14 @@ $('otsu').onclick=()=>{S.thrAuto=true;$('thrv').textContent='自動';S.img&&run(
 $('run').onclick=()=>run();
 function run(){if(!S.img)return;$('run').disabled=true;$('run').textContent='計算中…';setTimeout(()=>{try{analyze()}catch(err){say('解析に失敗しました: '+err.message)}$('run').disabled=false;$('run').textContent='再計算'},30)}
 function analyze(){
-  const P=prep(),{sub,x0,y0,w:W,h:H}=P,minsz=+$('minsz').value||0,step=Math.max(1,+$('step').value||5),mode=$('amode').value;
+  const P=prep(),{sub,raw,x0,y0,w:W,h:H}=P,minsz=+$('minsz').value||0,step=Math.max(1,+$('step').value||5),mode=$('amode').value;
   const thr=S.thrAuto?otsuOf(sub):+$('thr').value;
   if(S.thrAuto){$('thr').value=thr;$('thrv').textContent=thr+' 自動'}
   const b=new Uint8Array(W*H);
   for(let y=1;y<H-1;y++)for(let x=1;x<W-1;x++){const i=y*W+x;if(sub[i]>thr)b[i]=1}
+  /* 根よりずっと太い明るい塊（種を支えるスポンジなど）を取り除く */
+  {const r=Math.max(3,Math.round(.004*S.W)),bin=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bin[i]=raw[i]>140?255:0;
+   const blob=filt(filt(filt(bin,W,H,r,true),W,H,r,false),W,H,3,false);for(let i=0;i<b.length;i++)if(blob[i])b[i]=0}
   /* 小さな塊と、測定範囲の左右の端に触れる物（水槽の側面など）を除去 */
   const lab=new Uint8Array(W*H),q=new Int32Array(W*H);
   for(let i=0;i<b.length;i++){if(!b[i]||lab[i])continue;let qh=0,qt=0,edge=false;q[qt++]=i;lab[i]=1;
